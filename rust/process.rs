@@ -8,13 +8,17 @@ use std::{
 };
 
 pub fn command(program: impl AsRef<OsStr>) -> Command {
-    let mut command = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut command = Command::new(program);
         command.creation_flags(0x08000000);
+        command
     }
-    command
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
 }
 
 pub fn capture(command: &mut Command, timeout: Duration) -> Result<Output> {
