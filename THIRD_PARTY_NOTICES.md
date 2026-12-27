@@ -64,5 +64,5 @@ without a compatible portable release keep caption extraction disabled.
 
 ## Other dependencies
 
-The application also uses third-party npm packages. Their license information
-is available in their respective package metadata and source repositories.
+The Windows Squirrel installer tooling uses third-party npm packages. Their
+license information is available in their package metadata and source repositories.

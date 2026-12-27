@@ -12,7 +12,7 @@ fn windows_version_info() {
     let patch = env!("CARGO_PKG_VERSION_PATCH");
     let version = env!("CARGO_PKG_VERSION");
     let resource = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("application.rc");
-    let icon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rust/electron.ico");
+    let icon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rust/app-icon.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     let icon = icon.to_string_lossy().replace('\\', "\\\\");
     let definition = format!(
