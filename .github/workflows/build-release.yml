@@ -42,18 +42,21 @@ jobs:
 
   macos:
     needs: verify
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15-intel, arch: x64 }
-          - { runner: macos-15, arch: arm64 }
-    runs-on: ${{ matrix.runner }}
+          - { arch: x64, rust_arch: x86_64 }
+          - { arch: arm64, rust_arch: aarch64 }
+    env:
+      BUILD_TARGET: ${{ matrix.rust_arch }}-apple-darwin
     steps:
       - uses: actions/checkout@v6
       - run: rustup update stable
-      - run: cargo build --locked --release
-      - run: bash scripts/make-rust-unix.sh ${{ matrix.arch }}
+      - run: rustup target add "$BUILD_TARGET"
+      - run: cargo build --locked --release --target "$BUILD_TARGET"
+      - run: bash scripts/make-rust-unix.sh ${{ matrix.arch }} "target/$BUILD_TARGET/release/ea-media-tools"
       - uses: actions/upload-artifact@v7
         with:
           name: ea-media-tools-macos-${{ matrix.arch }}

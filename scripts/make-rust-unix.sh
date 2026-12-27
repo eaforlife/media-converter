@@ -7,9 +7,15 @@ platform="$(uname -s)"
 out="$(pwd)/out/native-release"
 
 if [[ "$platform" == Darwin ]]; then
+  binary="${2:-target/release/ea-media-tools}"
+  mac_arch="$arch"
+  if [[ "$arch" == x64 ]]; then
+    mac_arch=x86_64
+  fi
+  xcrun lipo "$binary" -verify_arch "$mac_arch"
   app="$out/stage-$arch/EA Media Tools.app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out/macos-$arch"
-  cp target/release/ea-media-tools "$app/Contents/MacOS/"
+  cp "$binary" "$app/Contents/MacOS/ea-media-tools"
   cp config.ini presets.ini LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
   cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

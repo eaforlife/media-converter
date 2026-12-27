@@ -39,6 +39,8 @@ Writable state lives in packaged resources on Windows/macOS, XDG user data for D
 
 ## Releases
 
+macOS release jobs use the Intel runner for both Rust targets to avoid dependence on Apple Silicon runner availability. Verify the executable architecture before packaging each ZIP.
+
 `Cargo.toml` is the app version. Bump only on request and update `Cargo.lock` and the bundled config header. Normalize explicit releases to three components. An ordinary increment adds one patch, rolling patch 99 to the next minor at patch 0. Tag releases `v<version>` with matching `.github/release-notes/v<version>.md`.
 
 `updatepolicy` on main is the urgent-update gate. The minimum is 4.0.0. Raise it only once the required version and its installers are published. A required update blocks runtime initialization and offers Update and restart or Exit. Keep updater failures from bypassing the gate.
