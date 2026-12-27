@@ -112,6 +112,8 @@ Thumbs.db
 Desktop.ini
 # Downloaded third-party runtime binaries and their generated notices.
 /lib/
+/target/
+/.app-data/
 
 # Local LLM Agent rules
 .clinerules/

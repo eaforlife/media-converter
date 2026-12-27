@@ -4,6 +4,14 @@ All notable changes to EA Media Tools are documented here.
 
 ## [Unreleased]
 
+## [4.0.0]
+
+- Rebuilt EA Media Tools as a native Rust app with the familiar Electron layout, a scrollable source queue, and a redesigned encode progress window.
+- Added two-file Remux mode. Choose Source A or B independently for video, audio, and subtitles. Preview and crop follow the selected video source.
+- Sped up batch scans by reusing crop results for matching episodes with the same video format. Auto Crop samples 50 frames at 30%, 50%, and 70%.
+- Simplified track properties, language selection, and encoder controls. New jobs load saved preset defaults, and Settings and encode logs use a terminal view.
+- Windows updates migrate personalized settings and named presets before cleaning up older installations.
+
 ## [3.0.8] - 2026-11-28
 
 - Propagate batch subtitle dispositions by language, subtitle kind, and SDH identity while changing only the selected flag and preserving each file's stream order. Default and forced dispositions remain independent.

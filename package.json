@@ -1,7 +1,7 @@
 {
   "name": "ea-media-tools",
   "productName": "EA Media Tools",
-  "version": "3.0.8",
+  "version": "4.0.0",
   "codename": "leopard",
   "description": "A sleek desktop FFmpeg command builder and media transcoder.",
   "repository": {
@@ -14,9 +14,9 @@
     "node": ">=24.0.0 <25"
   },
   "scripts": {
-    "start": "electron-forge start",
-    "package": "electron-forge package",
-    "make": "electron-forge make",
+    "start": "cargo run --locked",
+    "package": "cargo build --locked --release",
+    "make": "npm run package && node scripts/make-rust-windows.mjs",
     "make:wix": "node scripts/make-wix.mjs",
     "publish": "electron-forge publish",
     "lint": "eslint \"**/*.{ts,mts}\"",

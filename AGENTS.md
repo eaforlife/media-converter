@@ -2,26 +2,21 @@
 
 ## Project
 
-EA Media Tools is an Electron desktop app written in TypeScript. Electron Forge builds it with Vite. Node.js 24 is required; use npm and keep `package-lock.json` in sync with dependency changes.
+EA Media Tools is a native Rust desktop app. Cargo builds the egui UI and FFmpeg orchestration. Use stable Rust and keep `Cargo.lock` in sync. Node.js 24 is used for Squirrel installer tooling and the retained Electron reference tests. Keep `package-lock.json` in sync with npm dependency changes.
 
 ## Layout
 
-- `src/main.ts`: Electron main process, app lifecycle, windows, IPC registration.
-- `src/preload.ts`: renderer bridge; expose narrow, typed APIs only.
-- `src/renderer.ts`, `src/index.css`, `index.html`: renderer UI and styling.
-- Other `src/*.ts` files: media, encoding, configuration, presets, and workflow modules. Most have a colocated `*.test.ts` file.
-- `src/shared-types.ts`: types shared across process boundaries.
-- `src/app-storage.ts`: packaged storage location for writable app data.
-- `forge.config.ts`, `vite.*.config.mts`, `tsconfig.json`, `eslint.config.mjs`: build and tooling configuration.
-- `scripts/`: packaging helpers; `.github/workflows/`: CI and release automation.
-- Root `config.ini` and `presets.ini` are packaged runtime data, not source modules.
-- `.vite/`, `out/`, and `node_modules/` are generated or installed; do not edit them.
+- `Cargo.toml` defines the native app version and entry point. `rust/main.rs` and `rust/ui.rs` own native startup and windows.
+- `rust/media.rs` probes, previews, analyzes crop, and groups episodes for crop reuse. `rust/encode.rs` builds and runs FFmpeg jobs. `rust/queue.rs` schedules encodes and metadata edits.
+- `rust/config.rs` loads INI values and writable state. `rust/runtime.rs` manages FFmpeg channels and capability caching. `rust/install.rs` handles Squirrel updates and migration before cleanup.
+- `src/` and the Forge files are the Electron compatibility reference. The native launch and release workflow use Cargo.
+- `scripts/` contains packaging helpers. `.github/workflows/` contains CI and release automation.
+- Root `config.ini` and `presets.ini` are packaged runtime data. `target/`, `.vite/`, `out/`, and `node_modules/` are generated or installed.
 
 ## Change guidance
 
-- Read the relevant implementation and its tests before changing behavior. Preserve Electron main/preload/renderer boundaries and validate all IPC inputs.
-- Prefer small, cohesive modules. Keep pure media/workflow logic out of `main.ts` and DOM/UI logic out of non-renderer modules.
-- Add or update a colocated `src/<module>.test.ts` for behavior changes. Keep `package.json`'s explicit test file list in sync when adding a test file.
+- Read the relevant implementation and tests before changing behavior. Keep process execution, media workflow, and UI responsibilities separate.
+- Add or update colocated Rust tests for native behavior changes. Tests that actually run FFmpeg are opt-in with `cargo test --locked -- --ignored`.
 - Keep preset parsing backward-compatible unless the task explicitly changes the file format. `presets.ini` has a leading `[Version: major.minor.patch]` freshness tag for remote preset updates; bump it when preset source content changes. Packaged builds read and write `config.ini` directly in `process.resourcesPath`; source refresh replaces managed defaults while preserving `[Personalized Defaults]` and `[System Capability Cache]` verbatim. The personalized section has its independent `defaults_tag` schema marker. App update/install events and app-version changes clear only the hardware cache so hardware is retested; source-only config refresh preserves both user settings and cache. Mutable app data is stored in the same resources directory for packaged builds and `.app-data/` in development. Windows uninstalls must never recursively delete `process.resourcesPath`.
 - Avoid unrelated edits to release metadata, runtime data, generated output, and documentation.
 
@@ -38,7 +33,7 @@ EA Media Tools is an Electron desktop app written in TypeScript. Electron Forge 
 
 - `[App]`: app identity, repositories, remote config/preset sources, and runtime release APIs.
 - `[App Version: major.minor.patch]` at the top of `config.ini`: identifies the app version that supplied the managed base config; it is not a source freshness tag.
-- `[Personalized Defaults]`: `defaults_tag` identifies the settings payload schema; `settings_json` is base64-encoded JSON for user-editable app preferences and the active working preset. This section is preserved across source updates and migrated from the previous app bundle before its directory is removed. `custom_preset.ini` continues to store named custom presets.
+- `[Personalized Defaults]`: `defaults_tag` identifies the settings payload schema. `settings_json` is base64-encoded JSON. The native app retains the payload verbatim during managed refresh. New conversions load the selected preset from `presets.ini` or `custom_preset.ini` and ignore legacy working-preset overrides. Ordinary edits last for the current queue. Migrate this section from the previous app bundle before cleanup. Named custom presets stay in `custom_preset.ini`.
 - `[Version: major.minor.patch]` at the top of `presets.ini`: source freshness tag for named built-in presets.
 - `[UI Defaults]`: default video preset, default codec, Main10 initial state, and the queue-track sync checkbox default. `apply_metadata_changes_to_queue` defaults checked, is user-toggleable for the current source queue, and is independent of source/output resolution. Main10 uses `default_main10`; source HDR/Main10 and named-preset choices can still request it when supported.
 - `[Video Behavior]`: app-wide buffer multiplier (default 3× max rate). Buffer size is calculated from the selected codec max rate and is not stored separately.
@@ -52,14 +47,19 @@ EA Media Tools is an Electron desktop app written in TypeScript. Electron Forge 
 - `[Audio Bitrates]`: AAC/Opus selector choices plus `aac_multichannel_base`, whose rates are stereo-equivalent AAC values scaled by `source channels / 2` for encoded multichannel audio. `[Audio Filters]` contains app-wide filter templates. Audio codec, format, per-codec rates, and compression defaults live in each named preset section in `presets.ini`.
 - `[Audio Filters]` is the source of surround downmix, timestamp resampling, compressor, and peak-limiter filter expressions; preserve source stream language metadata when encoding multichannel AAC.
 - `[Music Video Workflow]`: music-video detection and caption behavior.
-- `[Video Filters]`: HDR tone-map templates and bounded auto-crop sampling (`auto_crop_samples=2`, `auto_crop_frames=15`). Crop detection samples at 30% and 70% of the duration, scales frames to at most 320 pixels before CPU crop detection, and accepts a crop only when both samples agree; it does not scan the full video. Auto Crop is user-toggleable and independent of source/output resolution.
+- `[Video Filters]` defines HDR tone-map templates and bounded crop sampling. The current values are `auto_crop_samples=3` and `auto_crop_frames=50`. Sample 50 frames at each of 30%, 50%, and 70%, scale the long edge to at most 320 pixels, and accept a crop when a majority of samples agree.
+- `[UI Defaults]` sets Auto Crop, HDR-to-SDR tone mapping, lossless resampling to 48 kHz, and audio-only ReplayGain to on. Each is user-editable. Resolution does not change their defaults. Tone mapping applies to HDR video. Resampling is visible and applied only to encoded lossless audio in audio-only output. ReplayGain requires rsgain.
+- Remux takes two individual media files in order. Video, Audio, and Subtitles each show an exclusive Source A/B selector. A tab defaults to A if it has a matching track and otherwise selects B when available. Stream properties and maps follow the tab's source. Video crop and preview follow the Video selection. Remux shares the normal encoding options and emits one job.
+- The native workspace follows the Electron layout. Keep the source queue in a bounded, independently scrolling sidebar, the source preview and preset bar above the tabs, and the destination and encode controls in a fixed footer. The work area opens on the selected source's Summary. Use the Electron dark theme regardless of the OS color preference. Show one encode at a time in a paginated progress dialog. Keep all property sections expanded.
+- Property controls use 44px touch targets, rounded dropdowns, and sliders sized to the available card width. Source queue entries are whole clickable cards with a separate 44px remove target inside each card. Clicking remove only removes that source. Removing the final source returns to the start page.
+- Startup uses the Electron-style centered loading card with its animation and simplified status below it. Source inspection uses the same animation with a short status and completion count. Keep diagnostic detail in the startup log or error dialog. The start page has three equal File, Folder, and Remux cards, the original explanatory copy and media formats, and a runtime footer.
 - `[Encoder: <ffmpeg encoder id>]`: encoder labels, vendor/codec, platform availability, and supported Main10/High profiles.
 - Packaged writable state is stored beside bundled resources: `config.ini` (including `[Personalized Defaults]` and `[System Capability Cache]`), `presets.ini`, `managed-presets.ini`, `custom_preset.ini`, and `app.log`. This avoids Electron's roaming `userData` folder. Before removing prior Squirrel version directories, migrate personalized defaults and `custom_preset.ini` into the current resources folder. A legacy XML file named `config` is read only for first migration. Remove legacy `%APPDATA%/EA Media Tools`, `%APPDATA%/EA Media Conversion Tools`, and `%LOCALAPPDATA%/ea_media_tools` folders after migration, while protecting any path that contains the active install. App-version changes and reinstalls start without the hardware cache; a changed GPU driver also invalidates it.
 - `[UI Defaults]`, `[Video Behavior]`, `[Encode Concurrency]`, `[Metadata Edit Defaults]`, `[Video Filters]`, `[Video Output: *]`, `[Video Codec Rate Multipliers]`, and `[Main10 Defaults]` are parsed by `src/config.ts` and drive renderer/runtime behavior. The capability cache is stored in `[System Capability Cache]` in the same bundled `config.ini`; `cache_tag=1` and the GPU driver version identify a reusable cache. Rescan when the cache is absent, its tag is unsupported, or the driver version changes. Keep named-preset quality, tune, speed, format, audio, and intentional advanced-setting overrides in `presets.ini`.
 - Streaming defaults to HEVC Main10. Its 4K NVENC CQ override is `quality_nvenc_4k` in `[Streaming]`; use per-tier preset keys rather than adding renderer checks for a named preset's tier-specific quality.
 - `loadAppConfiguration()` refreshes source defaults from `[App] config_source_url` at startup while retaining personalized settings and the capability cache. Built-in presets refresh from `[App] preset_source_url` at startup when their `[Version: *]` tag is newer. Both remote files are validated before use; required config defaults must exist and parse successfully.
 - `presets.ini` must not define app-wide output tiers, codec ratios, or buffer multiplier. It may define named-preset-specific H.264 baseline max-rate and quality overrides by output tier; `src/renderer.ts` applies codec ratios from `config.ini` and derives the buffer from the resulting rate. Current bundled presets do not contain legacy `[Output: *]` sections.
-- The Video tab's language selector stays editable while video processing is enabled; `und` emits an undefined stream language. Video dispositions remain editable only in metadata-only mode.
+- The Video tab's language selector stays editable while video processing is enabled; `und` emits an undefined stream language. Video dispositions remain editable and Default starts checked.
 - Metadata-only edit mode includes every audio/subtitle stream by default and lets the user remove individual tracks; disabled tracks are excluded with negative stream maps while all remaining streams retain source order and existing dispositions. Metadata-only `strip_metadata` starts from `[Metadata Edit Defaults]`.
 - Queue track sync follows `[UI Defaults] apply_metadata_changes_to_queue` when a queue loads. When checked, track edits match subtitles by source language, subtitle kind, hearing-impaired/SDH identity, and relative order only for duplicate identities; default, forced, and hearing-impaired flags propagate independently. Missing identities are skipped. When unchecked, each source's settings remain independent. The sidebar remove control drops a queued source and releases its preview.
 - Keep Surround displays source audio cards and generated stereo downmixes in actual output order, with distinct output numbers; a downmix can remain enabled when its source audio output is unchecked, and only multichannel sources receive a generated stereo track.
@@ -72,7 +72,8 @@ EA Media Tools is an Electron desktop app written in TypeScript. Electron Forge 
 - “Keep surround audio and add a stereo downmix” retains the surround output and adds an encoded two-channel track. The Audio tab exposes that generated track's codec, bitrate, output flags, and language; its language starts from the source stream. **Start New** in the pre-encode workspace releases source previews, clears the queued sources and per-source settings, and returns to the welcome page.
 - Electron's taskbar bar is queue-wide: average each queued job's completion, count finished jobs as 100%, and reset at queue termination. Encode progress prefers FFmpeg output timestamps, then encoded/expected frames, then FPS times elapsed wall time; keep the estimate monotonic and below 100% until completion. Preserve the last bitrate when FFmpeg omits it and refresh from rolling output-size samples. rsgain's percentage output is normalized into the app's encode progress events; do not pass through its terminal bar as the queue bar.
 - NVIDIA decode selects the matching available `*_cuvid` decoder (NVDEC) by default. Keep CUDA as FFmpeg's hardware-frame/filter device; crop is passed to CUVID only when that decoder supports it.
-- Video scanning waits for ffprobe, the 320px preview, and crop detection before returning sources. After ffprobe, preview and crop work run concurrently in separate single-task queues; the next source can be probed by the other inspection worker meanwhile. Crop detection samples 15 frames at 30% and 70% of the duration, scales to at most 320 pixels before detection, and maps the crop back to source dimensions. Use cached CUDA/NVDEC and CUDA scaling when available; retry failed analysis on CPU and keep failures non-fatal. Video scan concurrency is capped at two files; audio-only scan concurrency is CPU-bounded up to 12.
+- Probe and preview every source. Batch crop analysis uses the first episode with the same normalized title, year, release group, coded dimensions, pixel aspect ratio, codec, pixel format, and field order. Missing release identity or differing video format triggers independent analysis. Remux always scans A and B separately. Use cached CUDA/NVDEC and retry failed analysis on CPU.
+- On Windows startup, verify the active Squirrel install root and each strictly older application directory before cleanup. Copy personalized defaults and named presets to the new resources directory first, clear the capability cache on install/update, and retry locked directories at a later startup. Skip junctions, active and newer versions, and unrelated folders.
 - No FFmpeg encoder or hardware capability test should remain resident while idle. Each subprocess exits after its task; on Windows Electron hardware acceleration is disabled. Do not claim zero GPU/VRAM use while the app is open, since the OS/window compositor and driver may still allocate resources. Keep GPU work bounded to active scans/encodes and release preview files when sources are cleared.
 - NVENC preset speed is mapped from the preset's `encoder_speed` (and optional tier-specific overrides). Faster NVENC throughput can be traded for quality/bitrate efficiency by choosing a faster speed preset and disabling multipass/lookahead/AQ features; these are preset-level quality decisions, not universally safe syntax tweaks. Streaming currently favors compression quality with `rc_lookahead=26`, AQ, and tier-specific multipass. Preserve those defaults unless the user explicitly requests a faster/lower-efficiency profile; avoid adding redundant CUDA flags because the existing NVDEC/CUDA path already selects hardware decode and CUDA frames.
 - Editing any knob keeps the selected preset active, so codec changes continue to resolve that preset's codec/tier defaults. Max Rate edits recalculate the buffer at `max_rate × buffer_multiplier`. **Add preset** opens the name/save controls; saved presets include video, audio, stream, processing, and filter settings. Custom video rates are stored as H.264 baseline values and scaled for the saved codec/bit depth when applied.
@@ -90,13 +91,11 @@ Runtime target: compare stable and prerelease Jellyfin FFmpeg major.minor versio
 
 ## Commands
 
-- `npm run lint` — ESLint
-- `npm run typecheck` — TypeScript check
-- `npm test` — Node test runner
-- `npm run check` — lint, typecheck, and tests
-- `npm start` — launch the app
-
-Run the narrowest relevant checks for a change, then `npm run check` when practical. Report checks that were not run.
+- `cargo run --locked` — launch the native app
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` — native checks
+- `cargo test --locked -- --ignored` — integration checks with local FFmpeg and FFprobe
+- `npm run make` — build and package the x64 Windows app with Squirrel
+- `npm run check` — historical Electron reference checks
 
 ## Keep agent context efficient
 
@@ -104,3 +103,8 @@ Run the narrowest relevant checks for a change, then `npm run check` when practi
 - Use `rg` to find symbols and callers, then read focused sections. Follow imports only as far as needed to understand the change.
 - Prefer the source and tests over release notes or user-facing documentation for implementation details.
 - Do not restate this guide in task notes or create extra repo-wide guidance files without a specific need.
+
+- Metadata languages use fixed language-name and three-letter-code choices including Undefined (und). Video Default initially starts checked and remains editable. All property sections stay expanded. Track cards separate source descriptions from output properties, and checked controls use orange.
+- Audio codec labels are AAC (libfdk_aac), OPUS (libopus), and Passthrough (copy). AAC encoding requires an FFmpeg build with libfdk_aac support. Source descriptions use language names, readable codec families, channel layouts, and detected Atmos labels. Video exposes Main 10 for HEVC, 10 bit for AV1, and High for H.264. Output dimensions remain derived internally. Video metadata omits hearing-impaired controls. Sliders show muted endpoint guidance, and the Summary command has no copy button.
+
+- Video Multipass is an editable dropdown for the current encode. None, Quarter resolution, and Full resolution retain the preset values 0, 1, and 2. Initial values and tier overrides come from the named preset. Global audio/subtitle inclusion is edited in Filters, with stream-level controls in each track tab.

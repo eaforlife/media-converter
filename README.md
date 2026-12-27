@@ -38,14 +38,17 @@ For first-launch behavior, preset and configuration details, and supported hardw
 
 ## Development
 
-Development and release builds require Node.js 24. Use the version declared in `.nvmrc`, then install and verify the project:
+The desktop app builds with stable Rust. For development, put FFmpeg and FFprobe on PATH or set `EA_FFMPEG_PATH` and `EA_FFPROBE_PATH`.
 
 ```bash
-nvm use
-npm ci
-npm run check
-npm run typecheck:compat
+cargo run --locked
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked -- --ignored
 ```
+
+Windows installer packaging also requires Node.js 24. Run `npm ci --ignore-scripts` and `npm run make` on x64 Windows.
 
 ## Licensing
 

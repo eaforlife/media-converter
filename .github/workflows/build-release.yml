@@ -14,13 +14,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: '.nvmrc'
-          cache: npm
-      - run: npm ci
-      - run: npm run check
-      - run: npm run typecheck:compat
+      - run: rustup update stable
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev ffmpeg
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked scans_one_episode -- --ignored
 
   windows:
     needs: verify
@@ -31,14 +30,14 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           cache: npm
-      - run: npm ci
-      - run: npm run make -- --platform=win32 --arch=x64
-        env:
-          EA_RELEASE_ARCH: x64
+      - run: rustup update stable
+      - run: cargo test --locked
+      - run: npm ci --ignore-scripts
+      - run: npm run make
       - uses: actions/upload-artifact@v7
         with:
           name: ea-media-tools-windows-x64
-          path: out/make/squirrel.windows/x64/**/*
+          path: out/native-release/windows-x64/*
           if-no-files-found: error
 
   macos:
@@ -46,20 +45,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
-    runs-on: macos-latest
+        include:
+          - { runner: macos-15-intel, arch: x64 }
+          - { runner: macos-15, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: '.nvmrc'
-          cache: npm
-      - run: npm ci
-      - run: npm run make -- --platform=darwin --arch=${{ matrix.arch }}
+      - run: rustup update stable
+      - run: cargo build --locked --release
+      - run: bash scripts/make-rust-unix.sh ${{ matrix.arch }}
       - uses: actions/upload-artifact@v7
         with:
           name: ea-media-tools-macos-${{ matrix.arch }}
-          path: out/make/zip/darwin/${{ matrix.arch }}/*.zip
+          path: out/native-release/macos-${{ matrix.arch }}/*.zip
           if-no-files-found: error
 
   debian:
@@ -67,21 +65,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
-    runs-on: ubuntu-latest
+        include:
+          - { runner: ubuntu-22.04, arch: amd64 }
+          - { runner: ubuntu-22.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: '.nvmrc'
-          cache: npm
-      - run: sudo apt-get update && sudo apt-get install -y fakeroot dpkg
-      - run: npm ci
-      - run: npm run make -- --platform=linux --arch=${{ matrix.arch }}
+      - run: rustup update stable
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
+      - run: cargo build --locked --release
+      - run: bash scripts/make-rust-unix.sh ${{ matrix.arch }}
       - uses: actions/upload-artifact@v7
         with:
           name: ea-media-tools-debian-${{ matrix.arch }}
-          path: out/make/deb/${{ matrix.arch }}/*.deb
+          path: out/native-release/debian-${{ matrix.arch }}/*.deb
           if-no-files-found: error
 
   release:
@@ -98,6 +95,5 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           prerelease: false
-          generate_release_notes: true
           body_path: .github/release-notes/${{ github.ref_name }}.md
           files: release-artifacts/**/*
