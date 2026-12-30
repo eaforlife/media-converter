@@ -1349,7 +1349,7 @@ pub fn run(
         }
         let mut cmd = command(extractor);
         cmd.args(["-out=srt", "-utf8", "-o"]).arg(&srt).arg(&source);
-        if run_process(&mut cmd, cancel, &send, None, None).is_ok()
+        if run_process(&mut cmd, "ccextractor", cancel, &send, None, None).is_ok()
             && srt.metadata().is_ok_and(|file| file.len() > 0)
         {
             add_caption(&mut args, &srt, caption);
@@ -1363,6 +1363,8 @@ pub fn run(
         let mut cmd = command(ffmpeg);
         cmd.args([
             "-hide_banner",
+            "-loglevel",
+            "warning",
             "-nostdin",
             "-y",
             "-progress",
@@ -1371,8 +1373,7 @@ pub fn run(
         ])
         .args(args)
         .arg(&staging);
-        send(Event::Message(display_command(ffmpeg, args, &job.output)));
-        run_process(&mut cmd, cancel, &send, job.duration, job.fps)
+        run_process(&mut cmd, "ffmpeg", cancel, &send, job.duration, job.fps)
     };
     if let Err(error) = encode(&args) {
         if let Some(fallback) = &job.fallback
@@ -1401,7 +1402,7 @@ pub fn run(
     {
         let mut cmd = command(rsgain);
         cmd.args(["custom", "-s", "i"]).arg(&staging);
-        run_process(&mut cmd, cancel, &send, None, None)?;
+        run_process(&mut cmd, "rsgain", cancel, &send, None, None)?;
     }
     if job.replace {
         let backup = directory
@@ -1456,12 +1457,17 @@ fn add_caption(args: &mut Vec<OsString>, path: &Path, caption: &Caption) {
 
 fn run_process(
     command: &mut std::process::Command,
+    tool: &str,
     cancel: &AtomicBool,
     send: &impl Fn(Event),
     duration: Option<f64>,
     fps: Option<f64>,
 ) -> Result<()> {
     use std::time::Instant;
+    send(Event::Message(format_command(
+        format!("<{tool}>"),
+        command.get_args(),
+    )));
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1491,7 +1497,7 @@ fn run_process(
     let mut handle = |stdout: bool, line: String| {
         if let Some((key, value)) = line.split_once('=')
             && stdout
-            && duration.is_some()
+            && tool == "ffmpeg"
         {
             let number = || {
                 value
@@ -1518,15 +1524,14 @@ fn run_process(
                                 .zip(fps)
                                 .map(|(speed, fps)| speed * start.elapsed().as_secs_f64() / fps)
                         });
-                    if let Some(estimate) = estimate {
-                        progress =
-                            progress.max((estimate / duration.unwrap()).clamp(0.0, 0.99) as f32);
+                    if let (Some(estimate), Some(duration)) = (estimate, duration) {
+                        progress = progress.max((estimate / duration).clamp(0.0, 0.99) as f32);
                         send(Event::Progress(progress));
                     }
                 }
                 _ => {}
             }
-        } else if !line.trim().is_empty() {
+        } else if diagnostic(tool, stdout, &line) {
             if !stdout {
                 last_error.clone_from(&line);
             }
@@ -1554,51 +1559,79 @@ fn run_process(
     if status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "{}: {status} {last_error}",
-            command.get_program().to_string_lossy()
-        )
-        .into())
+        Err(format!("<{tool}>: {status} {last_error}").into())
     }
 }
 
+fn diagnostic(tool: &str, stdout: bool, line: &str) -> bool {
+    if tool == "ffmpeg" {
+        return !stdout && !line.trim().is_empty();
+    }
+    let lower = line.to_ascii_lowercase();
+    ["error", "warn", "failed", "fatal", "cannot", "unable to"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
 pub fn display_command(ffmpeg: &Path, args: &[OsString], output: &Path) -> String {
-    let quote = |arg: &OsStr| {
-        let value = arg.to_string_lossy();
-        if value.is_empty()
-            || value
-                .chars()
-                .any(|c| !c.is_alphanumeric() && !"-_./:\\=@+,".contains(c))
-        {
-            if cfg!(windows) {
-                format!("'{}'", value.replace('\'', "''"))
-            } else {
-                format!("'{}'", value.replace('\'', "'\\''"))
-            }
+    format_command(
+        quote(ffmpeg.as_os_str()),
+        args.iter()
+            .map(OsString::as_os_str)
+            .chain([output.as_os_str()]),
+    )
+}
+
+fn quote(arg: &OsStr) -> String {
+    let value = arg.to_string_lossy();
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| !c.is_alphanumeric() && !"-_./:\\=@+,".contains(c))
+    {
+        if cfg!(windows) {
+            format!("'{}'", value.replace('\'', "''"))
         } else {
-            value.into_owned()
+            format!("'{}'", value.replace('\'', "'\\''"))
         }
-    };
-    let executable = quote(ffmpeg.as_os_str());
+    } else {
+        value.into_owned()
+    }
+}
+
+fn format_command<'a>(executable: String, args: impl Iterator<Item = &'a OsStr>) -> String {
     let executable = if cfg!(windows) && executable.starts_with('\'') {
         format!("& {executable}")
     } else {
         executable
     };
     std::iter::once(executable)
-        .chain(args.iter().map(|arg| quote(arg)))
-        .chain([quote(output.as_os_str())])
+        .chain(args.map(quote))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         media::{Scan, probe},
         process::capture,
     };
+
+    #[test]
+    fn conversion_logs_hide_the_program_path_and_skip_progress() {
+        let mut cmd = command("private/ffmpeg");
+        cmd.args(["-i", "my file.mp4"]);
+        assert_eq!(
+            format_command("<ffmpeg>".into(), cmd.get_args()),
+            "<ffmpeg> -i 'my file.mp4'"
+        );
+        assert!(!diagnostic("ffmpeg", true, "frame=42"));
+        assert!(diagnostic("ffmpeg", false, "Invalid data found"));
+        assert!(!diagnostic("rsgain", true, "Scanning audio"));
+        assert!(diagnostic("ccextractor", true, "Warning: damaged captions"));
+    }
 
     #[test]
     fn aac_uses_fdk_and_resampling_is_limited_to_audio_only() {
@@ -1720,8 +1753,10 @@ mod tests {
     #[test]
     #[ignore = "requires FFmpeg and FFprobe on PATH"]
     fn scans_one_episode_per_release_and_encodes_independent_remux_sources() {
-        let ffmpeg = Path::new("ffmpeg");
-        let ffprobe = Path::new("ffprobe");
+        check_remux(Path::new("ffmpeg"), Path::new("ffprobe"));
+    }
+
+    pub(crate) fn check_remux(ffmpeg: &Path, ffprobe: &Path) {
         let directory = tempfile::tempdir().unwrap();
         let paths = [
             fixture(
@@ -1821,6 +1856,11 @@ mod tests {
             "{result:?}\n{}",
             diagnostics.get_mut().unwrap().join("\n")
         );
+        let lines = diagnostics.get_mut().unwrap();
+        assert!(lines[0].starts_with("<ffmpeg> -hide_banner -loglevel warning "));
+        assert!(!lines.iter().any(|line| line.starts_with("Input #")
+            || line.starts_with("frame=")
+            || line.contains("Stream mapping:")));
         let result = probe(ffprobe, &job.output).unwrap();
         assert_eq!(result.video().unwrap().height, 200);
         assert_eq!(result.tracks(Kind::Audio).next().unwrap().language(), "eng");

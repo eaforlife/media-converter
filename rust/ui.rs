@@ -23,9 +23,9 @@ mod landing;
 mod layout;
 mod track_labels;
 
-const ORANGE: Color32 = Color32::from_rgb(255, 115, 63);
-const SURFACE: Color32 = Color32::from_rgb(19, 23, 29);
-const MUTED: Color32 = Color32::from_rgb(161, 172, 188);
+const ORANGE: Color32 = Color32::from_rgb(255, 107, 53);
+const SURFACE: Color32 = Color32::from_rgb(20, 24, 32);
+const MUTED: Color32 = Color32::from_rgb(148, 158, 175);
 const SUMMARY: usize = 4;
 const TABS: [(usize, &str); 5] = [
     (SUMMARY, "Summary"),
@@ -34,7 +34,7 @@ const TABS: [(usize, &str); 5] = [
     (2, "Subtitles"),
     (3, "Filters"),
 ];
-const BORDER: Color32 = Color32::from_rgb(38, 44, 53);
+const BORDER: Color32 = Color32::from_rgb(37, 43, 54);
 
 enum Message {
     Config(Box<Config>, Update),
@@ -394,19 +394,39 @@ struct Queue {
     throughput: Vec<String>,
     bitrate: Vec<String>,
     cancel: Vec<Arc<AtomicBool>>,
-    log: VecDeque<(usize, String)>,
-    page: Option<usize>,
+    log: Vec<VecDeque<String>>,
+    page: JobPage,
     started: Vec<Option<Instant>>,
     ended: Vec<Option<Instant>>,
     finished: usize,
 }
 
+#[derive(Default)]
+struct JobPage {
+    index: usize,
+    browsing: bool,
+}
+
+impl JobPage {
+    fn select(&mut self, index: usize, running: bool) {
+        self.index = index;
+        self.browsing = !running;
+    }
+
+    fn started(&mut self, index: usize) {
+        if !self.browsing || self.index == index {
+            self.select(index, true);
+        }
+    }
+}
+
 impl Queue {
     fn log(&mut self, job: usize, message: String) {
-        if self.log.len() == 240 {
-            self.log.pop_front();
+        let lines = &mut self.log[job];
+        if lines.len() == 240 {
+            lines.remove(1);
         }
-        self.log.push_back((job, message));
+        lines.push_back(message);
     }
 }
 
@@ -434,7 +454,9 @@ pub struct App {
 impl App {
     pub fn new(context: &eframe::CreationContext<'_>, executable: PathBuf) -> Self {
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(14, 17, 21);
+        visuals.panel_fill = layout::BACKGROUND;
+        visuals.extreme_bg_color = Color32::from_rgb(10, 12, 16);
+        visuals.widgets.noninteractive.bg_stroke.color = BORDER;
         visuals.window_fill = SURFACE;
         visuals.selection.bg_fill = Color32::from_rgb(104, 50, 30);
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(25, 30, 38);
@@ -446,7 +468,24 @@ impl App {
         visuals.widgets.active.fg_stroke.color = Color32::from_rgb(233, 236, 242);
         visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(191, 199, 210);
         visuals.selection.stroke.color = ORANGE;
-        visuals.widgets.inactive.bg_stroke.color = Color32::from_rgb(104, 112, 125);
+        visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(222, 226, 234);
+        visuals.widgets.hovered.bg_stroke.color = Color32::from_rgb(69, 77, 89);
+        visuals.widgets.active.bg_stroke.color = ORANGE;
+        #[cfg(windows)]
+        if let Some(font) = std::env::var_os("WINDIR")
+            .and_then(|dir| std::fs::read(PathBuf::from(dir).join("Fonts/segoeui.ttf")).ok())
+        {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("Segoe UI".into(), egui::FontData::from_owned(font).into());
+            fonts
+                .families
+                .get_mut(&egui::FontFamily::Proportional)
+                .unwrap()
+                .insert(0, "Segoe UI".into());
+            context.egui_ctx.set_fonts(fonts);
+        }
         context.egui_ctx.set_theme(egui::Theme::Dark);
         context.egui_ctx.set_visuals_of(egui::Theme::Dark, visuals);
         context.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
@@ -487,7 +526,7 @@ impl App {
             runtime: None,
             update: Update {
                 available: None,
-                minimum: None,
+                required: None,
             },
             executable,
             workspace: None,
@@ -525,14 +564,20 @@ impl App {
             match Config::load(&executable) {
                 Ok(mut config) => {
                     let update = if config.packaged {
-                        runtime::check_update(&config.ini)
+                        match runtime::check_update(&config.ini) {
+                            Ok(update) => update,
+                            Err(err) => {
+                                send(Message::Error(err.to_string()));
+                                return;
+                            }
+                        }
                     } else {
                         Update {
                             available: None,
-                            minimum: None,
+                            required: None,
                         }
                     };
-                    if config.packaged && update.minimum.is_none() {
+                    if config.packaged && update.required.is_none() {
                         for detail in runtime::refresh_configuration(&mut config) {
                             send(Message::Notice(detail));
                         }
@@ -563,7 +608,7 @@ impl App {
                 Message::Config(config, update) => {
                     self.config = Some(config);
                     self.update = update;
-                    self.busy = self.update.minimum.is_none();
+                    self.busy = self.update.required.is_none();
                     if self.busy {
                         self.initialize_runtime(context);
                     }
@@ -678,7 +723,11 @@ impl App {
                 }
                 Message::Progress(index, event) => {
                     if let Some(queue) = &mut self.queue {
-                        queue.started[index].get_or_insert_with(Instant::now);
+                        if queue.started[index].is_none() {
+                            queue.started[index] = Some(Instant::now());
+                            queue.page.started(index);
+                            queue.status[index] = "Encoding".into();
+                        }
                         match event {
                             Event::Progress(progress) => {
                                 queue.progress[index] = queue.progress[index].max(progress);
@@ -697,6 +746,15 @@ impl App {
                         queue.finished += 1;
                         queue.ended[index] = Some(Instant::now());
                         queue.progress[index] = 1.0;
+                        if !queue.page.browsing
+                            && queue.page.index == index
+                            && let Some(active) =
+                                queue.started.iter().enumerate().rfind(|(i, start)| {
+                                    start.is_some() && queue.ended[*i].is_none()
+                                })
+                        {
+                            queue.page.index = active.0;
+                        }
                         queue.status[index] = match result {
                             Ok(()) => "Completed".into(),
                             Err(error) => {
@@ -853,21 +911,23 @@ impl App {
             .get("App", "update_repository")
             .unwrap_or_default()
             .to_owned();
+        let required = self.update.required.clone();
         if install::updater(&executable).is_none() {
+            let release = required.map_or_else(|| "latest".to_owned(), |v| format!("tag/v{v}"));
             context.open_url(egui::OpenUrl::new_tab(format!(
-                "https://github.com/{repository}/releases/latest"
+                "https://github.com/{repository}/releases/{release}"
             )));
             return;
         }
         self.updating = true;
         self.notice = "Installing update".into();
         let send = sender(&self.tx, context);
-        thread::spawn(
-            move || match install::install_update(&executable, &repository) {
+        thread::spawn(move || {
+            match install::install_update(&executable, &repository, required.as_ref()) {
                 Ok(()) => send(Message::Restart),
                 Err(error) => send(Message::Error(error.to_string())),
-            },
-        );
+            }
+        });
     }
 
     fn start_encode(&mut self, context: &egui::Context) -> Result<()> {
@@ -903,8 +963,8 @@ impl App {
             status: vec!["Queued".into(); jobs.len()],
             throughput: vec![String::new(); jobs.len()],
             bitrate: vec![String::new(); jobs.len()],
-            log: VecDeque::new(),
-            page: None,
+            log: vec![VecDeque::new(); jobs.len()],
+            page: JobPage::default(),
             started: vec![None; jobs.len()],
             ended: vec![None; jobs.len()],
             finished: 0,
@@ -1014,13 +1074,19 @@ impl eframe::App for App {
                 .frame(
                     egui::Frame::new()
                         .fill(layout::TOPBAR)
-                        .inner_margin(egui::Margin::symmetric(18, 12)),
+                        .inner_margin(egui::Margin::symmetric(26, 12)),
                 )
                 .show(context, |ui| {
                     ui.horizontal(|ui| {
                         landing::brand(ui);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
+                            if self.show_settings {
+                                if ui.button("Close settings").clicked()
+                                    || context.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    self.show_settings = false;
+                                }
+                            } else if ui
                                 .add_enabled(
                                     self.config.is_some()
                                         && !self.busy
@@ -1060,6 +1126,8 @@ impl eframe::App for App {
         }
         if splash {
             self.splash(context);
+        } else if self.show_settings {
+            self.settings(context);
         } else if self.workspace.is_some() {
             self.workspace(context);
         } else {
@@ -1088,9 +1156,6 @@ impl eframe::App for App {
                     });
                 });
         }
-        if self.show_settings {
-            self.settings(context);
-        }
         if self.show_notice {
             let mut open = true;
             egui::Window::new("Details")
@@ -1111,7 +1176,7 @@ impl eframe::App for App {
 
 impl App {
     fn splash(&mut self, context: &egui::Context) {
-        let failed = !self.busy && !self.updating && self.update.minimum.is_none();
+        let failed = !self.busy && !self.updating && self.update.required.is_none();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(context, |ui| {
@@ -1137,14 +1202,17 @@ impl App {
                             ui.add_space(25.0);
                             landing::orbit(ui, failed);
                             ui.add_space(20.0);
-                            if let Some(minimum) = &self.update.minimum {
+                            if let Some(minimum) = &self.update.required {
                                 ui.heading("Update required");
-                                ui.label(format!("Version {minimum} or later is required."));
+                                ui.label(format!("Version {minimum} is required."));
                                 if ui
                                     .add_enabled(!self.updating, action("Update and restart"))
                                     .clicked()
                                 {
                                     self.start_update(context);
+                                }
+                                if !self.updating && !self.notice.is_empty() {
+                                    ui.add(egui::Label::new(&self.notice).wrap());
                                 }
                                 if ui.button("Exit").clicked() {
                                     context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1266,75 +1334,100 @@ impl App {
         };
         let mut changed = false;
         let can_switch = self.workspace.is_none();
-        let mut open = self.show_settings;
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .default_width(480.0)
+        let runtime = self.runtime.as_ref();
+        let margin = ((context.content_rect().width() - 780.0) / 2.0).clamp(24.0, 127.0) as i8;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(layout::BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(margin, 24)),
+            )
             .show(context, |ui| {
-                for (key, text, fallback) in [
-                    (
-                        "hardwareAcceleration",
-                        "Use available hardware encoders and decode",
-                        true,
-                    ),
-                    (
-                        "smartFileNaming",
-                        "Use show and episode names for output",
-                        true,
-                    ),
-                    (
-                        "separateAudioDirectory",
-                        "Put audio conversions in a separate folder",
-                        true,
-                    ),
-                    ("simultaneousEncoding", "Allow simultaneous encoding", true),
-                ] {
-                    let mut enabled = setting(config, key, fallback);
-                    if ui
-                        .add_enabled_ui(key != "hardwareAcceleration" || can_switch, |ui| {
-                            checkbox(ui, &mut enabled, text)
-                        })
-                        .inner
-                        .changed()
-                    {
-                        config.settings[key] = serde_json::json!(enabled);
-                        changed = true;
-                    }
-                }
-                if self
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.prerelease.is_some())
-                {
-                    let mut stable = setting(config, "useStableFfmpeg", true);
-                    if ui
-                        .add_enabled_ui(can_switch, |ui| {
-                            checkbox(ui, &mut stable, "Use stable Jellyfin FFmpeg")
-                        })
-                        .inner
-                        .changed()
-                    {
-                        config.settings["useStableFfmpeg"] = serde_json::json!(stable);
-                        changed = true;
-                    }
-                }
-                if let Some(runtime) = &self.runtime {
-                    ui.label(
-                        runtime
-                            .channel(setting(config, "useStableFfmpeg", true))
-                            .version
-                            .as_str(),
-                    );
-                }
-                section_label(ui, "STARTUP LOG");
-                terminal_log(
-                    ui,
-                    "startup_log",
-                    180.0,
-                    self.startup.iter().map(String::as_str),
-                );
+                ScrollArea::vertical()
+                    .id_salt("settings_page")
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Settings").size(28.0).strong());
+                        card(ui, |ui| {
+                            section_label(ui, "CONVERSION");
+                            if !can_switch {
+                                ui.label(
+                                    RichText::new(
+                                        "Start a new queue to change hardware or FFmpeg settings.",
+                                    )
+                                    .color(MUTED),
+                                );
+                            }
+                            for (key, text, fallback) in [
+                                (
+                                    "hardwareAcceleration",
+                                    "Use available hardware encoders and decode",
+                                    true,
+                                ),
+                                (
+                                    "smartFileNaming",
+                                    "Use show and episode names for output",
+                                    true,
+                                ),
+                                (
+                                    "separateAudioDirectory",
+                                    "Put audio conversions in a separate folder",
+                                    true,
+                                ),
+                                ("simultaneousEncoding", "Allow simultaneous encoding", true),
+                            ] {
+                                let mut enabled = setting(config, key, fallback);
+                                if ui
+                                    .add_enabled_ui(
+                                        key != "hardwareAcceleration" || can_switch,
+                                        |ui| checkbox(ui, &mut enabled, text),
+                                    )
+                                    .inner
+                                    .changed()
+                                {
+                                    config.settings[key] = serde_json::json!(enabled);
+                                    changed = true;
+                                }
+                            }
+                            if self
+                                .runtime
+                                .as_ref()
+                                .is_some_and(|runtime| runtime.prerelease.is_some())
+                            {
+                                let mut stable = setting(config, "useStableFfmpeg", true);
+                                if ui
+                                    .add_enabled_ui(can_switch, |ui| {
+                                        checkbox(ui, &mut stable, "Use stable Jellyfin FFmpeg")
+                                    })
+                                    .inner
+                                    .changed()
+                                {
+                                    config.settings["useStableFfmpeg"] = serde_json::json!(stable);
+                                    changed = true;
+                                }
+                            }
+                        });
+                        if let Some(runtime) = runtime {
+                            card(ui, |ui| {
+                                section_label(ui, "JELLYFIN FFMPEG");
+                                let channel =
+                                    runtime.channel(setting(config, "useStableFfmpeg", true));
+                                ui.label(&channel.version);
+                                let path = channel.ffmpeg.display().to_string();
+                                ui.add(
+                                    egui::Label::new(RichText::new(path).monospace().color(MUTED))
+                                        .wrap(),
+                                );
+                            });
+                        }
+                        section_label(ui, "STARTUP LOG");
+                        terminal_log(
+                            ui,
+                            "startup_log",
+                            180.0,
+                            self.startup.iter().map(String::as_str),
+                        );
+                    });
             });
-        self.show_settings = open;
         if changed && let Err(error) = config.save_settings() {
             self.notice = error.to_string();
         }
@@ -1541,7 +1634,7 @@ fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> egui::InnerRespon
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(egui::Stroke::new(1.0_f32, BORDER))
-        .corner_radius(9)
+        .corner_radius(11)
         .inner_margin(14)
         .show(ui, |ui| {
             ui.set_min_width((width - 30.0).max(0.0));
@@ -1770,13 +1863,7 @@ fn terminal_log<'a>(
 
 fn queue_page(context: &egui::Context, queue: &mut Queue) -> bool {
     let complete = queue.finished == queue.jobs.len();
-    let index = queue.page.unwrap_or_else(|| {
-        queue
-            .progress
-            .iter()
-            .position(|progress| *progress < 1.0)
-            .unwrap_or(queue.jobs.len() - 1)
-    });
+    let index = queue.page.index;
     let job = &queue.jobs[index];
     let elapsed = queue.started[index].map(|start| {
         queue.ended[index]
@@ -1798,39 +1885,35 @@ fn queue_page(context: &egui::Context, queue: &mut Queue) -> bool {
     let width = (context.content_rect().width() - 56.0).min(750.0);
     let mut reset = false;
     egui::Modal::new(egui::Id::new("encode_progress"))
-        .backdrop_color(Color32::from_black_alpha(180))
+        .backdrop_color(Color32::from_rgba_unmultiplied(4, 6, 9, 209))
         .frame(
             egui::Frame::new()
-                .fill(SURFACE)
-                .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                .inner_margin(24)
-                .corner_radius(12),
+                .fill(layout::TOPBAR)
+                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(54, 61, 72)))
+                .inner_margin(22)
+                .corner_radius(15),
         )
         .show(context, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 10.0;
-            card(ui, |ui| {
-                section_label(
-                    ui,
-                    &format!(
-                        "ENCODE {} OF {} · {}",
-                        index + 1,
-                        queue.jobs.len(),
-                        queue.status[index]
-                            .split('.')
-                            .next()
-                            .unwrap_or_default()
-                            .to_uppercase()
-                    ),
-                );
-                ui.add(egui::Label::new(RichText::new(&job.name).size(22.0).strong()).truncate());
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .fill(ORANGE)
-                        .show_percentage()
-                        .desired_height(16.0),
-                );
-            });
+            let summary = format!(
+                "ENCODE {} OF {} · {}",
+                index + 1,
+                queue.jobs.len(),
+                queue.status[index]
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_uppercase()
+            );
+            ui.label(RichText::new(summary).size(12.0).strong().color(ORANGE));
+            ui.add(egui::Label::new(RichText::new(&job.name).size(22.0).strong()).truncate());
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .fill(ORANGE)
+                    .show_percentage()
+                    .desired_height(16.0),
+            );
             let elapsed = layout::timestamp(elapsed.map_or(0, |elapsed| elapsed.as_secs()));
             let remaining = remaining.map_or_else(|| "—".into(), layout::timestamp);
             ui.columns(4, |columns| {
@@ -1872,10 +1955,7 @@ fn queue_page(context: &egui::Context, queue: &mut Queue) -> bool {
                 ui,
                 ("live_output", index),
                 log_height,
-                queue
-                    .log
-                    .iter()
-                    .filter_map(|(job_index, line)| (*job_index == index).then_some(line.as_str())),
+                queue.log[index].iter().map(String::as_str),
             );
             ui.separator();
             ui.horizontal_wrapped(|ui| {
@@ -1883,14 +1963,22 @@ fn queue_page(context: &egui::Context, queue: &mut Queue) -> bool {
                     .add_enabled(index > 0, egui::Button::new("Previous"))
                     .clicked()
                 {
-                    queue.page = Some(index - 1);
+                    let target = index - 1;
+                    queue.page.select(
+                        target,
+                        queue.started[target].is_some() && queue.ended[target].is_none(),
+                    );
                 }
                 ui.label(format!("{} / {}", index + 1, queue.jobs.len()));
                 if ui
                     .add_enabled(index + 1 < queue.jobs.len(), egui::Button::new("Next"))
                     .clicked()
                 {
-                    queue.page = Some(index + 1);
+                    let target = index + 1;
+                    queue.page.select(
+                        target,
+                        queue.started[target].is_some() && queue.ended[target].is_none(),
+                    );
                 }
                 if queue.progress[index] < 1.0 {
                     let cancelling = queue.cancel[index].load(Ordering::Relaxed);
@@ -3100,6 +3188,25 @@ fn propagate(target: &mut Track, before: &Track, after: &Track) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browsing_pauses_until_returning_to_a_running_or_starting_job() {
+        let mut page = JobPage::default();
+        page.started(1);
+        assert_eq!(page.index, 1);
+        page.select(0, false);
+        page.started(2);
+        assert_eq!(page.index, 0);
+        page.select(2, true);
+        page.started(3);
+        assert_eq!(page.index, 3);
+        page.select(5, false);
+        page.started(4);
+        assert_eq!(page.index, 5);
+        page.started(5);
+        page.started(6);
+        assert_eq!(page.index, 6);
+    }
 
     #[test]
     fn new_workspace_loads_saved_preset_values() {

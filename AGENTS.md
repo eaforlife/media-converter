@@ -37,10 +37,13 @@ Writable state lives in packaged resources on Windows/macOS, XDG user data for D
 - Music Video only scales sources above 1080p. Preserve supported subtitle/container combinations. CCExtractor requires enabled extraction and subtitle processing, included subtitles, and a selected detected CEA-608/708 stream. Keep temporary SRT through muxing, stage Windows non-ASCII input when needed, and relay diagnostics to the encode log.
 - Progress prefers output timestamps, then frames, then FPS and elapsed time. Keep progress monotonic and below 100% until completion and preserve bitrate between reports. The taskbar averages all jobs and resets when the queue ends. Keep runtime subprocesses and hardware probes bounded to active work. Enable the Jellyfin prerelease selector and download that channel only when its major/minor exceeds stable. Use supported CUVID crop and avoid redundant CUDA device flags.
 
+- Packaged builds use only the downloaded tools under the writable app root in `lib/<channel>` with a release marker. FFmpeg and FFprobe must share a channel. PATH and EA tool overrides are development-only. Retry transient Windows folder locks after verification. The ignored `downloaded_pair` test downloads Jellyfin into a temporary directory and runs a synthetic conversion.
+- Settings replaces the main view until Close settings or Escape. Preserve the workspace and show the active FFmpeg path there. Conversion logs show commands with tool placeholders and warnings/errors only. Follow new starts while viewing a running job, pausing when browsing completed or future jobs.
+
 ## Releases
 
 macOS release jobs use the Intel runner for both Rust targets to avoid dependence on Apple Silicon runner availability. Verify the executable architecture before packaging each ZIP.
 
 `Cargo.toml` is the app version. Bump only on request and update `Cargo.lock` and the bundled config header. Normalize explicit releases to three components. An ordinary increment adds one patch, rolling patch 99 to the next minor at patch 0. Tag releases `v<version>` with matching `.github/release-notes/v<version>.md`.
 
-`updatepolicy` on main is the urgent-update gate. The minimum is 4.0.0. Raise it only once the required version and its installers are published. A required update blocks runtime initialization and offers Update and restart or Exit. Keep updater failures from bypassing the gate.
+`updatepolicy` on main is the urgent-update gate. With urgentUpdate enabled, minVersion requires an exact match. Set it only after verifying publication of the release and all installers. Missing or invalid policy and a policy older than the installation require retry. Never downgrade. A required update blocks runtime initialization and offers Update and restart or Exit. Keep updater failures from bypassing the gate.

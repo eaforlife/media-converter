@@ -2,10 +2,10 @@ use super::{MUTED, ORANGE, Workspace, card, section_label};
 use crate::media::{Kind, Source};
 use eframe::egui::{self, Color32, FontId, Rect, RichText, Ui, Vec2, pos2, vec2};
 
-pub(super) const BACKGROUND: Color32 = Color32::from_rgb(11, 14, 19);
+pub(super) const BACKGROUND: Color32 = Color32::from_rgb(10, 12, 16);
 pub(super) const TOPBAR: Color32 = Color32::from_rgb(16, 19, 25);
-pub(super) const SIDEBAR: Color32 = Color32::from_rgb(14, 17, 22);
-const SELECTED: Color32 = Color32::from_rgb(26, 30, 38);
+pub(super) const SIDEBAR: Color32 = Color32::from_rgb(15, 18, 24);
+const SELECTED: Color32 = Color32::from_rgb(36, 27, 26);
 const SOURCE_ROW_HEIGHT: f32 = 76.0;
 
 pub(super) struct Panes {

@@ -21,7 +21,7 @@ Download the `darwin-arm64` ZIP for Apple silicon or `darwin-x64` for Intel. Ext
 Install the downloaded `.deb` package, for example:
 
 ```bash
-sudo apt install ./ea-media-tools_4.0.0_amd64.deb
+sudo apt install ./ea-media-tools_4.0.1_amd64.deb
 ```
 
 Use the package ending in `arm64.deb` on ARM64 systems. Remove the app with `sudo apt remove ea-media-tools`.
@@ -35,6 +35,8 @@ Use the package ending in `arm64.deb` on ARM64 systems. Remove the app with `sud
 For first-launch behavior, preset and configuration details, and supported hardware encoders, see the [EA Media Tools technical guide](https://github.com/eaforlife/eajelly#ea-media-tools).
 
 ## Development
+
+Packaged builds verify the update policy online before startup. When urgent updates are enabled, the installed version must match the published version. Settings shows the active Jellyfin FFmpeg path. Packaged builds use the app?s own downloaded tools.
 
 The desktop app builds with stable Rust. For development, put FFmpeg and FFprobe on PATH or set `EA_FFMPEG_PATH` and `EA_FFPROBE_PATH`.
 

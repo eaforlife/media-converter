@@ -22,6 +22,29 @@ pub(super) fn background(ui: &Ui) {
         }
     }
     painter.add(egui::Shape::mesh(mesh));
+    for (x, y, tint) in [
+        (0.28, 0.39, Color32::from_rgba_unmultiplied(255, 94, 40, 20)),
+        (
+            0.80,
+            0.84,
+            Color32::from_rgba_unmultiplied(121, 71, 255, 14),
+        ),
+    ] {
+        let mut glow = egui::Mesh::default();
+        let center = bounds.min + vec2(bounds.width() * x, bounds.height() * y);
+        glow.colored_vertex(center, tint);
+        for i in 0..=48 {
+            let angle = std::f32::consts::TAU * i as f32 / 48.0;
+            glow.colored_vertex(
+                center + egui::Vec2::angled(angle) * 370.0,
+                Color32::TRANSPARENT,
+            );
+            if i > 0 {
+                glow.add_triangle(0, i, i + 1);
+            }
+        }
+        painter.add(egui::Shape::mesh(glow));
+    }
     for x in (0..bounds.width() as usize).step_by(52) {
         painter.vline(
             bounds.left() + x as f32,
@@ -218,6 +241,8 @@ fn source_card(
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
     let primary = matches!(selection, Selection::Files);
+    let lift = ui.ctx().animate_bool(response.id, response.hovered());
+    let rect = rect.translate(vec2(0.0, -3.0 * lift));
     let fill = if response.hovered() {
         Color32::from_rgb(26, 30, 37)
     } else if primary {
@@ -225,7 +250,13 @@ fn source_card(
     } else {
         Color32::from_rgb(20, 23, 29)
     };
-    let line = if response.hovered() || primary {
+    let line = if response.hovered() {
+        if primary {
+            ORANGE
+        } else {
+            Color32::from_rgb(69, 77, 89)
+        }
+    } else if primary {
         Color32::from_rgb(160, 80, 49)
     } else {
         BORDER

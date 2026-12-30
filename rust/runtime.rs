@@ -54,7 +54,7 @@ struct Asset {
 
 pub struct Update {
     pub available: Option<String>,
-    pub minimum: Option<String>,
+    pub required: Option<semver::Version>,
 }
 
 fn agent(timeout: u64) -> ureq::Agent {
@@ -85,25 +85,37 @@ fn major_minor(tag: &str) -> Option<(u64, u64)> {
     Some((version.major, version.minor))
 }
 
-pub fn check_update(config: &Ini) -> Update {
-    let repo = config.get("App", "update_repository").unwrap_or_default();
+fn required_update(body: &str, current: &semver::Version) -> Result<Option<semver::Version>> {
+    let ini = Ini::parse(&format!("[Update]\n{body}"))?;
+    if !ini.flag("Update", "urgentUpdate")? {
+        return Ok(None);
+    }
+    let target = version(ini.required("Update", "minVersion")?).ok_or("Invalid update version")?;
+    if target < *current {
+        return Err("The published policy is older than this installation. Retry after the release policy refreshes.".into());
+    }
+    Ok((target != *current).then_some(target))
+}
+
+pub fn check_update(config: &Ini) -> Result<Update> {
+    let repo = config.required("App", "update_repository")?;
     let current = version(env!("CARGO_PKG_VERSION")).unwrap();
     let policy_url = format!("https://raw.githubusercontent.com/{repo}/main/updatepolicy");
-    let application_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let (minimum, available) = std::thread::scope(|scope| {
-        let minimum = scope.spawn(|| {
-            let body = get(&policy_url).ok()?;
-            let ini = Ini::parse(&format!("[Update]\n{body}")).ok()?;
-            let tag = ini.get("Update", "minVersion")?;
-            (ini.flag("Update", "urgentUpdate").ok()? && version(tag)? > current)
-                .then(|| tag.to_owned())
-        });
-        let available = fetch::<Release>(&application_url).ok().and_then(|release| {
-            (version(&release.tag_name)? > current).then_some(release.tag_name)
-        });
-        (minimum.join().unwrap_or_default(), available)
-    });
-    Update { available, minimum }
+    let body = get(&policy_url).map_err(|err| format!("Cannot verify update policy. {err}"))?;
+    let required = required_update(&body, &current)?;
+    let available = if required.is_none() {
+        fetch::<Release>(&format!(
+            "https://api.github.com/repos/{repo}/releases/latest"
+        ))
+        .ok()
+        .and_then(|release| (version(&release.tag_name)? > current).then_some(release.tag_name))
+    } else {
+        None
+    };
+    Ok(Update {
+        available,
+        required,
+    })
 }
 
 pub fn refresh_configuration(config: &mut Config) -> Vec<String> {
@@ -151,16 +163,36 @@ pub fn refresh_configuration(config: &mut Config) -> Vec<String> {
     errors
 }
 
+fn managed_folder(root: &Path, channel: &str, tools: &[&str]) -> Option<PathBuf> {
+    let dir = root.join(channel);
+    (dir.join("release-tag").is_file()
+        && tools
+            .iter()
+            .all(|name| dir.join(executable(name)).is_file()))
+    .then_some(dir)
+}
+
+fn development_tool(name: &str) -> Option<PathBuf> {
+    std::env::var_os(format!("EA_{}_PATH", name.to_ascii_uppercase())).map(PathBuf::from)
+}
+
+fn stable_tools(packaged: bool, root: &Path) -> Result<(PathBuf, PathBuf)> {
+    if let Some(dir) = managed_folder(root, "ffmpeg-stable", &["ffmpeg", "ffprobe"]) {
+        return Ok((
+            dir.join(executable("ffmpeg")),
+            dir.join(executable("ffprobe")),
+        ));
+    }
+    if packaged {
+        return Err("Jellyfin FFmpeg and FFprobe are missing. Check your connection and retry the download.".into());
+    }
+    let tool = |name| development_tool(name).unwrap_or_else(|| executable(name).into());
+    Ok((tool("ffmpeg"), tool("ffprobe")))
+}
+
 impl Runtime {
     pub fn load(config: &Config, notify: &(impl Fn(String) + Sync)) -> Result<Self> {
-        let dirs = [
-            std::env::current_exe()?
-                .parent()
-                .ok_or("Missing executable directory")?
-                .join("lib"),
-            config.root.join("lib"),
-        ];
-        let target = dirs[1].clone();
+        let target = std::path::absolute(config.root.join("lib"))?;
         if config.packaged {
             fs::create_dir_all(&target)?;
         }
@@ -219,23 +251,12 @@ impl Runtime {
             (None, None)
         };
 
-        let locate = |channel: &str, tool: &str| {
-            dirs.iter()
-                .map(|dir| dir.join(channel).join(executable(tool)))
-                .find(|path| path.is_file())
-        };
-        let prefer = |path: Option<PathBuf>, channel, name| {
-            path.map(|path| path.join(executable(name)))
-                .or_else(|| locate(channel, name))
-        };
-        let ffmpeg = std::env::var_os("EA_FFMPEG_PATH")
-            .map(PathBuf::from)
-            .or_else(|| prefer(stable.clone(), "ffmpeg-stable", "ffmpeg"))
-            .unwrap_or_else(|| executable("ffmpeg").into());
-        let ffprobe = std::env::var_os("EA_FFPROBE_PATH")
-            .map(PathBuf::from)
-            .or_else(|| prefer(stable, "ffmpeg-stable", "ffprobe"))
-            .unwrap_or_else(|| executable("ffprobe").into());
+        let (ffmpeg, ffprobe) = stable_tools(config.packaged, &target)?;
+        if config.packaged && stable.is_none() {
+            notify("Using locally installed Jellyfin FFmpeg".into());
+        }
+        notify(format!("FFmpeg: {}", ffmpeg.display()));
+        notify(format!("FFprobe: {}", ffprobe.display()));
         notify("Verifying FFmpeg and hardware capabilities".into());
         let stable = channel(config, ffmpeg, ffprobe, true)?;
         let prerelease = prerelease.and_then(|folder| {
@@ -268,11 +289,17 @@ impl Runtime {
             } else {
                 None
             };
-            let name_env = format!("EA_{}_PATH", name.to_ascii_uppercase());
-            std::env::var_os(name_env)
-                .map(PathBuf::from)
-                .or(installed)
-                .or_else(|| locate(name, name))
+            installed
+                .or_else(|| {
+                    managed_folder(&target, name, &[name]).map(|dir| dir.join(executable(name)))
+                })
+                .or_else(|| {
+                    if config.packaged {
+                        None
+                    } else {
+                        development_tool(name)
+                    }
+                })
         };
         let (gain, captions) = std::thread::scope(|scope| {
             let gain = scope.spawn(|| {
@@ -348,6 +375,21 @@ fn tool_output(path: &Path, args: &[&str]) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&result.stdout).into_owned()
         + &String::from_utf8_lossy(&result.stderr))
+}
+
+// Windows can briefly hold the directory open after the verification processes exit.
+fn move_runtime(from: &Path, to: &Path) -> std::io::Result<()> {
+    for attempt in 0..=6 {
+        match fs::rename(from, to) {
+            Err(err)
+                if cfg!(windows) && attempt < 6 && matches!(err.raw_os_error(), Some(5 | 32)) =>
+            {
+                std::thread::sleep(Duration::from_millis(50 << attempt));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
 }
 
 fn install_runtime(
@@ -448,19 +490,25 @@ fn install_runtime(
             } else {
                 "--version"
             }],
-        )?;
+        )
+        .map_err(|err| format!("Could not verify {tool}: {err}"))?;
     }
     config::write_atomic(&binaries.join("release-tag"), &release.tag_name)?;
     let backup = stage.path().join("previous");
     if folder.exists() {
-        fs::rename(&folder, &backup)?;
+        move_runtime(&folder, &backup)?;
     }
-    if let Err(error) = fs::rename(binaries, &folder) {
-        if backup.exists() && fs::rename(&backup, &folder).is_err() {
+    if let Err(error) = move_runtime(binaries, &folder) {
+        if backup.exists() && move_runtime(&backup, &folder).is_err() {
             let backup = stage.keep().join("previous");
             return Err(format!("{error}. Previous runtime is at {}", backup.display()).into());
         }
-        return Err(error.into());
+        return Err(format!(
+            "Cannot move {} into {}: {error}",
+            binaries.display(),
+            folder.display()
+        )
+        .into());
     }
     Ok(folder)
 }
@@ -660,6 +708,63 @@ fn detect(ini: &Ini, ffmpeg: &Path) -> Result<Capabilities> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_tools_require_a_complete_managed_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("ffmpeg-stable");
+        fs::create_dir(&dir).unwrap();
+        let pair = (
+            dir.join(executable("ffmpeg")),
+            dir.join(executable("ffprobe")),
+        );
+        fs::write(&pair.0, []).unwrap();
+        fs::write(dir.join("release-tag"), "test").unwrap();
+        assert!(stable_tools(true, root).is_err());
+        fs::write(&pair.1, []).unwrap();
+        assert_eq!(stable_tools(true, root).unwrap(), pair);
+    }
+
+    #[test]
+    #[ignore = "downloads Jellyfin FFmpeg into a temporary managed installation"]
+    fn downloaded_pair_runs_from_managed_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ini = Ini::parse(include_str!("../config.ini")).unwrap();
+        let release: Release = fetch(ini.required("App", "ffmpeg_release_api").unwrap()).unwrap();
+        let suffix = ffmpeg_asset().unwrap();
+        let asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name.ends_with(suffix))
+            .unwrap();
+        let folder = install_runtime(
+            tmp.path(),
+            "ffmpeg-stable",
+            &release,
+            asset,
+            &["ffmpeg", "ffprobe"],
+            &|msg| println!("{msg}"),
+        )
+        .unwrap();
+        let (ffmpeg, ffprobe) = stable_tools(true, tmp.path()).unwrap();
+        crate::encode::tests::check_remux(&ffmpeg, &ffprobe);
+        for tool in [ffmpeg, ffprobe] {
+            assert!(tool.is_absolute() && tool.starts_with(&folder));
+            let info = tool_output(&tool, &["-version"]).unwrap();
+            println!("{} {}", tool.display(), info.lines().next().unwrap());
+        }
+    }
+
+    #[test]
+    fn urgent_policy_only_allows_exact_match() {
+        let policy = "urgentUpdate=1\nminVersion=2.1.0";
+        let check = |v| required_update(policy, &version(v).unwrap());
+        assert_eq!(check("2.0.9").unwrap(), version("2.1.0"));
+        assert_eq!(check("2.1.0").unwrap(), None);
+        assert!(check("2.1.1").is_err());
+        assert!(required_update("urgentUpdate=1", &version("1.0.0").unwrap()).is_err());
+    }
 
     #[test]
     fn runtime_channels_only_differ_on_major_minor() {

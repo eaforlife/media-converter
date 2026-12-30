@@ -180,7 +180,11 @@ fn migrate(resources: &Path, previous: &[(Version, PathBuf)]) -> Result<()> {
     config::write_atomic(&config_path, &text)
 }
 
-pub fn install_update(executable: &Path, repository: &str) -> Result<()> {
+pub fn install_update(
+    executable: &Path,
+    repository: &str,
+    required: Option<&Version>,
+) -> Result<()> {
     let updater = updater(executable).ok_or("Install the latest version from the releases page")?;
     if !repository.split('/').all(|part| {
         !part.is_empty()
@@ -191,7 +195,11 @@ pub fn install_update(executable: &Path, repository: &str) -> Result<()> {
     {
         return Err("Invalid update repository".into());
     }
-    let url = format!("https://github.com/{repository}/releases/latest/download");
+    let release = required.map_or_else(
+        || "latest/download".to_owned(),
+        |v| format!("download/v{v}"),
+    );
+    let url = format!("https://github.com/{repository}/releases/{release}");
     let output = capture(
         command(&updater).args(["--update", &url]),
         Duration::from_secs(300),
@@ -220,6 +228,7 @@ pub fn install_update(executable: &Path, repository: &str) -> Result<()> {
         let path = entry.path();
         if let Some(version) = install_version(&entry.file_name().to_string_lossy())
             && version > current
+            && required.is_none_or(|target| target == &version)
             && real_directory(&path, &root)
             && path.join(executable_name).is_file()
         {
