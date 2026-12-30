@@ -667,7 +667,7 @@ fn channel(config: &Config, ffmpeg: PathBuf, ffprobe: PathBuf, stable: bool) -> 
     })
 }
 
-fn detect(ini: &Ini, ffmpeg: &Path) -> Result<Capabilities> {
+pub(crate) fn detect(ini: &Ini, ffmpeg: &Path) -> Result<Capabilities> {
     let encoders = tool_output(ffmpeg, &["-hide_banner", "-encoders"])?;
     let has_encoder = |id: &str| {
         encoders
@@ -716,6 +716,9 @@ fn detect(ini: &Ini, ffmpeg: &Path) -> Result<Capabilities> {
             capabilities.encoders.push(encoder.to_owned());
         }
     }
+    capabilities
+        .encoders
+        .sort_by_key(|id| !id.ends_with("_nvenc"));
     if capabilities
         .encoders
         .iter()

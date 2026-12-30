@@ -100,3 +100,41 @@ jobs:
           prerelease: false
           body_path: .github/release-notes/${{ github.ref_name }}.md
           files: release-artifacts/**/*
+      - name: Require the published hotfix after verifying installers
+        if: github.ref_name == 'v4.0.2'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/release.json"
+          python3 - "$RUNNER_TEMP/release.json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          release = json.loads(Path(sys.argv[1]).read_text())
+          tag = os.environ["GITHUB_REF_NAME"]
+          if release["tag_name"] != tag or release["draft"] or release["prerelease"]:
+              sys.exit("Expected the published stable hotfix")
+          version = tag.removeprefix("v")
+          expected = {
+              f"EA-Media-Tools-{version}-x64-Setup.exe",
+              f"ea_media_tools_x64-{version}-full.nupkg",
+              "RELEASES",
+              *(f"EA-Media-Tools-{version}-darwin-{arch}.zip" for arch in ("x64", "arm64")),
+              *(f"ea-media-tools_{version}-{arch}.deb" for arch in ("amd64", "arm64")),
+          }
+          uploaded = {a["name"] for a in release["assets"] if a["state"] == "uploaded" and a["size"] > 0}
+          if expected - uploaded:
+              sys.exit(f"Missing release assets {expected - uploaded}")
+          PY
+          git fetch origin main
+          git switch --detach FETCH_HEAD
+          grep -Fx 'version = "4.0.2"' Cargo.toml
+          grep -Fx 'urgentUpdate=1' updatepolicy
+          if grep -Fxq 'minVersion=4.0.2' updatepolicy; then exit 0; fi
+          grep -Fx 'minVersion=4.0.1' updatepolicy
+          sed -i 's/^minVersion=4\.0\.1$/minVersion=4.0.2/' updatepolicy
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add updatepolicy
+          git commit -m "Require published EA Media Tools 4.0.2"
+          git push origin HEAD:main

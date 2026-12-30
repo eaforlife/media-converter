@@ -3,6 +3,7 @@
 mod config;
 mod encode;
 mod install;
+mod logs;
 mod media;
 mod process;
 mod queue;
@@ -21,6 +22,9 @@ fn main() {
     };
     if install::installer_event(&executable) {
         return;
+    }
+    if let Ok((root, _)) = config::Config::storage(&executable) {
+        logs::start(&root);
     }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1150.0, 780.0])
@@ -43,6 +47,7 @@ fn main() {
 }
 
 fn show_error(message: &str) {
+    logs::app(message);
     rfd::MessageDialog::new()
         .set_title("EA Media Tools")
         .set_description(message)

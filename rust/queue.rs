@@ -15,6 +15,7 @@ pub enum Update {
 }
 
 pub struct Schedule<'a> {
+    pub logs: &'a Path,
     pub jobs: &'a [Job],
     pub cancel: &'a [Arc<AtomicBool>],
     pub ffmpeg: &'a Path,
@@ -92,6 +93,22 @@ impl Schedule<'_> {
                             dispatch.active += 1;
                             index
                         };
+                        let log = crate::logs::create(self.logs, "conversion")
+                            .map_err(|err| {
+                                crate::logs::app(format!("Cannot create conversion log: {err}"))
+                            })
+                            .ok();
+                        let record = |line: &str| {
+                            if let Some(file) = &log {
+                                crate::logs::line(file, line);
+                            }
+                        };
+                        record(&format!(
+                            "EA Media Tools {} | {} -> {}",
+                            env!("CARGO_PKG_VERSION"),
+                            self.jobs[index].source.display(),
+                            self.jobs[index].output.display()
+                        ));
                         let result = if self.cancel[index].load(Ordering::Relaxed) {
                             Err("Cancelled".into())
                         } else {
@@ -102,6 +119,18 @@ impl Schedule<'_> {
                                 self.captions,
                                 &self.cancel[index],
                                 |event| {
+                                    match &event {
+                                        Event::Message(line) => record(line),
+                                        Event::Detail(line) => {
+                                            record(line);
+                                            return;
+                                        }
+                                        Event::Throughput(fps) => record(&format!("{fps:.1} fps")),
+                                        Event::Progress(progress) => {
+                                            record(&format!("{:.1}%", progress * 100.0))
+                                        }
+                                        Event::Bitrate(rate) => record(rate),
+                                    }
                                     if adaptive && let Event::Throughput(fps) = &event {
                                         let mut dispatch = state.lock().unwrap();
                                         if !dispatch.measured {
@@ -118,6 +147,10 @@ impl Schedule<'_> {
                                 },
                             )
                         };
+                        match &result {
+                            Ok(()) => record("Completed"),
+                            Err(err) => record(&format!("Failed: {err}")),
+                        }
                         send(Update::Finished(index, result));
                         let mut dispatch = state.lock().unwrap();
                         dispatch.active -= 1;

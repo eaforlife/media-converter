@@ -224,6 +224,10 @@ pub fn validate(config: &Ini) -> Result<()> {
         }
     }
     config.required("Video Filters", "hdr_to_sdr")?;
+    let cuda = config.required("Video Filters", "cuda_tonemap")?;
+    if !cuda.starts_with("tonemap_cuda=") || !cuda.contains("{format}") {
+        return Err("Invalid CUDA tonemapping filter".into());
+    }
     for (key, maximum) in [("auto_crop_samples", 9), ("auto_crop_frames", 250)] {
         if !(1..=maximum).contains(&config.number::<u32>("Video Filters", key)?) {
             return Err(format!("[Video Filters] {key} must be between 1 and {maximum}").into());
@@ -285,7 +289,7 @@ fn resources(executable: &Path) -> Option<PathBuf> {
 }
 
 impl Config {
-    pub fn load(executable: &Path) -> Result<Self> {
+    pub fn storage(executable: &Path) -> Result<(PathBuf, bool)> {
         let resources = resources(executable);
         let packaged = resources.is_some();
         let root = resources.unwrap_or(std::env::current_dir()?.join(".app-data"));
@@ -302,6 +306,11 @@ impl Config {
             root
         };
         fs::create_dir_all(&root)?;
+        Ok((root, packaged))
+    }
+
+    pub fn load(executable: &Path) -> Result<Self> {
+        let (root, packaged) = Self::storage(executable)?;
         let local_config = if packaged {
             None
         } else {

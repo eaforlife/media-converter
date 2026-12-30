@@ -45,6 +45,10 @@ pub struct Stream {
     #[serde(rename = "codec_name", default)]
     pub codec: String,
     #[serde(default)]
+    pub codec_long_name: String,
+    #[serde(default)]
+    pub codec_tag_string: String,
+    #[serde(default)]
     pub profile: String,
     #[serde(default)]
     pub pix_fmt: String,
@@ -97,22 +101,57 @@ impl Stream {
             .unwrap_or("und")
     }
 
+    fn video_metadata(&self) -> String {
+        let mut text = format!(
+            "{} {} {} {}",
+            self.codec, self.codec_long_name, self.codec_tag_string, self.profile
+        );
+        for tag in self.tags.values() {
+            text.push(' ');
+            text.push_str(tag);
+        }
+        for data in &self.side_data_list {
+            text.push(' ');
+            text.push_str(&data.to_string());
+        }
+        text.make_ascii_lowercase();
+        text
+    }
+
+    pub fn dynamic_range(&self) -> &'static str {
+        let text = self.video_metadata();
+        if self.color_transfer.eq_ignore_ascii_case("arib-std-b67") {
+            "HLG"
+        } else if ["hdr10+", "dynamic hdr plus", "smpte2094"]
+            .iter()
+            .any(|s| text.contains(s))
+        {
+            "HDR10+"
+        } else if self.color_transfer.eq_ignore_ascii_case("smpte2084")
+            || ["mastering display", "content light level", "hdr10"]
+                .iter()
+                .any(|s| text.contains(s))
+        {
+            "HDR10"
+        } else if Self::has_dv(&text) {
+            "Dolby Vision"
+        } else {
+            "SDR"
+        }
+    }
+
     pub fn hdr(&self) -> bool {
-        matches!(self.color_transfer.as_str(), "smpte2084" | "arib-std-b67")
-            || self.dolby_vision()
-            || self.side_data_list.iter().any(|item| {
-                item["side_data_type"]
-                    .as_str()
-                    .is_some_and(|name| name.contains("HDR") || name.contains("Mastering display"))
-            })
+        self.dynamic_range() != "SDR"
+    }
+
+    fn has_dv(text: &str) -> bool {
+        static DV: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("dolby.?vision|dovi|dvhe|dvh1").unwrap());
+        DV.is_match(text)
     }
 
     pub fn dolby_vision(&self) -> bool {
-        self.side_data_list.iter().any(|item| {
-            item["side_data_type"]
-                .as_str()
-                .is_some_and(|name| name.contains("DOVI") || name.contains("Dolby Vision"))
-        })
+        Self::has_dv(&self.video_metadata())
     }
 
     pub fn text_subtitle(&self) -> bool {
@@ -784,6 +823,29 @@ mod tests {
                 .group
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dynamic_range_uses_transfer_tags_and_side_data() {
+        for (transfer, tag, metadata, expected, dv) in [
+            ("bt709", "hvc1", "", "SDR", false),
+            ("arib-std-b67", "hvc1", "", "HLG", false),
+            ("smpte2084", "dvhe", "", "HDR10", true),
+            ("", "dvh1", "", "Dolby Vision", true),
+            ("", "hvc1", "Content light level metadata", "HDR10", false),
+            (
+                "",
+                "hvc1",
+                "DOVI configuration record",
+                "Dolby Vision",
+                true,
+            ),
+            ("", "hvc1", "SMPTE2094-40", "HDR10+", false),
+        ] {
+            let stream: Stream = serde_json::from_value(serde_json::json!({"index":0,"codec_type":"video","color_transfer":transfer,"codec_tag_string":tag,"side_data_list":[{"side_data_type":metadata}]})).unwrap();
+            assert_eq!(stream.dynamic_range(), expected);
+            assert_eq!(stream.dolby_vision(), dv);
+        }
     }
 
     #[test]

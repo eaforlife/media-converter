@@ -614,11 +614,19 @@ impl App {
                     }
                 }
                 Message::Ready(runtime) => {
+                    crate::logs::app(format!(
+                        "Ready: {}. Encoders {:?}, decoders {:?}, FDK AAC {}",
+                        runtime.stable.version,
+                        runtime.stable.capabilities.encoders,
+                        runtime.stable.capabilities.cuvid,
+                        runtime.stable.capabilities.fdk
+                    ));
                     self.runtime = Some(*runtime);
                     self.busy = false;
                     self.notice.clear();
                 }
                 Message::Notice(notice) => {
+                    crate::logs::app(&notice);
                     push(&mut self.startup, notice.clone());
                     self.notice = notice;
                 }
@@ -694,6 +702,9 @@ impl App {
                                     current.options.append(&mut workspace.options);
                                     current.previews.append(&mut workspace.previews);
                                     self.notice = errors.join("\n");
+                                    if !self.notice.is_empty() {
+                                        crate::logs::app(&self.notice);
+                                    }
                                     self.busy = false;
                                     continue;
                                 }
@@ -720,6 +731,9 @@ impl App {
                     }
                     self.busy = false;
                     self.notice = errors.join("\n");
+                    if !self.notice.is_empty() {
+                        crate::logs::app(&self.notice);
+                    }
                 }
                 Message::Progress(index, event) => {
                     if let Some(queue) = &mut self.queue {
@@ -738,6 +752,7 @@ impl App {
                             }
                             Event::Bitrate(bitrate) => queue.bitrate[index] = bitrate,
                             Event::Message(message) => queue.log(index, message),
+                            Event::Detail(_) => (),
                         }
                     }
                 }
@@ -769,6 +784,7 @@ impl App {
                     }
                 }
                 Message::Error(error) => {
+                    crate::logs::app(&error);
                     self.busy = false;
                     self.updating = false;
                     self.notice = error;
@@ -986,10 +1002,12 @@ impl App {
             .get("Encode Concurrency", "minimum_fps_per_job")
             .unwrap_or("0")
             .parse()?;
+        let logs = config.root.join("logs");
         let simultaneous = setting(config, "simultaneousEncoding", true);
         self.queue = Some(queue);
         thread::spawn(move || {
             crate::queue::Schedule {
+                logs: &logs,
                 jobs: &jobs,
                 cancel: &cancel,
                 ffmpeg: &ffmpeg,
@@ -1419,6 +1437,9 @@ impl App {
                                 );
                             });
                         }
+                        if ui.button("Open logs folder").clicked() {
+                            reveal_output(config.root.join("logs"));
+                        }
                         section_label(ui, "STARTUP LOG");
                         terminal_log(
                             ui,
@@ -1624,6 +1645,7 @@ impl App {
             && start
             && let Err(error) = self.start_encode(context)
         {
+            crate::logs::app(format!("Cannot start conversion: {error}"));
             self.notice = error.to_string();
         }
     }
@@ -1769,11 +1791,7 @@ fn source_hero(ui: &mut Ui, workspace: &Workspace, compact: bool) {
                                 ),
                             );
                             if !compact {
-                                source_stat(
-                                    ui,
-                                    "DYNAMIC RANGE",
-                                    if video.hdr() { "HDR" } else { "SDR" },
-                                );
+                                source_stat(ui, "DYNAMIC RANGE", video.dynamic_range());
                             }
                         } else if let Some(format) = source
                             .format
@@ -2255,6 +2273,8 @@ fn workspace_tab(
     };
     let index = workspace.selected;
     let original_options = workspace.options[index].clone();
+    let was_keep =
+        original_options.keep_surround && original_options.encode_audio && !workspace.metadata_only;
     let mut route = workspace.route();
     if let (Some(kind), Some(current)) = (kind, workspace.routing) {
         let mut selected = current.index(kind);
@@ -2336,11 +2356,18 @@ fn workspace_tab(
                     let presets = preset_ini(config, &options.preset);
                     video_settings(ui, options, &config.ini, presets, video, encoders)?;
                 }
-                if let Some(track) = workspace.tracks[route.video].0.get_mut(&video.index) {
+                for (n, video) in selected
+                    .tracks(Kind::Video)
+                    .take(if metadata { usize::MAX } else { 1 })
+                    .enumerate()
+                {
+                    let Some(track) = workspace.tracks[route.video].0.get_mut(&video.index) else {
+                        continue;
+                    };
                     let previous = track.clone();
                     card(ui, |ui| {
-                        section_label(ui, "VIDEO METADATA");
-                        edit_metadata(ui, track, Kind::Video);
+                        section_label(ui, &format!("VIDEO METADATA ? {}", n + 1));
+                        ui.push_id(video.index, |ui| edit_metadata(ui, track, Kind::Video));
                     });
                     if *track != previous {
                         changes.push((route.video, video.index, previous, track.clone()));
@@ -2643,8 +2670,17 @@ fn workspace_tab(
             });
         }
     }
-    if workspace.routing.is_none() && workspace.sync_tracks {
-        for (source, index, before, after) in changes {
+    let keep = workspace.options[index].keep_surround
+        && workspace.options[index].encode_audio
+        && !metadata;
+    if was_keep != keep {
+        for (tracks, source) in workspace.tracks.iter_mut().zip(&workspace.sources) {
+            tracks.surround(source, keep);
+        }
+    }
+    for (source, index, before, after) in changes {
+        workspace.tracks[source].exclusive(&workspace.sources[source], index, &before, &after);
+        if workspace.routing.is_none() && workspace.sync_tracks {
             sync_track(workspace, source, index, &before, &after);
         }
     }
@@ -3157,6 +3193,7 @@ fn sync_track(
             {
                 propagate(track, before, after);
             }
+            workspace.tracks[target].exclusive(source, other.index, before, after);
         }
     }
 }

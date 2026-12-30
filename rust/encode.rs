@@ -50,7 +50,7 @@ pub struct TrackSettings(pub BTreeMap<usize, Track>);
 
 impl TrackSettings {
     pub fn new(source: &Source, options: &Options) -> Self {
-        Self(
+        let mut settings = Self(
             source
                 .streams
                 .iter()
@@ -63,7 +63,13 @@ impl TrackSettings {
                     let mut track = Track::from_stream(stream, codec, bitrate);
                     if stream.kind == Kind::Audio && stream.channels > 2 {
                         track.bitrate.clone_from(&options.downmix_bitrate);
-                        track.stereo = Some(Box::new(track.clone()));
+                        let mut stereo = track.clone();
+                        stereo.default = false;
+                        stereo.forced = false;
+                        if stereo.codec == "copy" {
+                            stereo.codec = "libfdk_aac".into();
+                        }
+                        track.stereo = Some(Box::new(stereo));
                     }
                     if stream.kind == Kind::Subtitle && options.preset == "Music Video" {
                         track.enabled = matches!(
@@ -74,7 +80,90 @@ impl TrackSettings {
                     (stream.index, track)
                 })
                 .collect(),
-        )
+        );
+        for kind in [Kind::Video, Kind::Audio, Kind::Subtitle] {
+            let mut default = false;
+            let mut forced = false;
+            for stream in source.tracks(kind) {
+                let track = settings.0.get_mut(&stream.index).unwrap();
+                track.default &= !default;
+                track.forced &= !forced;
+                default |= track.default;
+                forced |= track.forced;
+            }
+        }
+        if options.keep_surround && options.encode_audio {
+            settings.surround(source, true);
+        }
+        settings
+    }
+
+    pub fn surround(&mut self, source: &Source, keep: bool) {
+        let chosen = source
+            .tracks(Kind::Audio)
+            .filter_map(|s| {
+                let track = self.0.get(&s.index)?;
+                (track.enabled && track.stereo.as_ref()?.enabled)
+                    .then_some((!track.default, s.index))
+            })
+            .min()
+            .map(|(_, index)| index);
+        for stream in source.tracks(Kind::Audio) {
+            let Some(track) = self.0.get_mut(&stream.index) else {
+                continue;
+            };
+            if keep && chosen.is_some() {
+                track.default = false;
+            }
+            if let Some(stereo) = &mut track.stereo {
+                if keep {
+                    stereo.default = chosen == Some(stream.index);
+                    stereo.forced = std::mem::take(&mut track.forced);
+                } else {
+                    track.default |= std::mem::take(&mut stereo.default);
+                    track.forced |= std::mem::take(&mut stereo.forced);
+                }
+            }
+        }
+    }
+
+    pub fn exclusive(&mut self, source: &Source, index: usize, before: &Track, after: &Track) {
+        let Some(stream) = source.streams.iter().find(|s| s.index == index) else {
+            return;
+        };
+        let selected = |flag: fn(&Track) -> bool| {
+            if flag(after) && !flag(before) {
+                Some(false)
+            } else if after.stereo.as_deref().is_some_and(flag)
+                && !before.stereo.as_deref().is_some_and(flag)
+            {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        let default = selected(|t| t.default);
+        let forced = selected(|t| t.forced);
+        if default.is_none() && forced.is_none() {
+            return;
+        }
+        for other in source.tracks(stream.kind) {
+            let Some(track) = self.0.get_mut(&other.index) else {
+                continue;
+            };
+            let apply = |track: &mut Track, stereo: bool| {
+                if let Some(winner) = default {
+                    track.default = other.index == index && winner == stereo;
+                }
+                if let Some(winner) = forced {
+                    track.forced = other.index == index && winner == stereo;
+                }
+            };
+            apply(track, false);
+            if let Some(stereo) = &mut track.stereo {
+                apply(stereo, true);
+            }
+        }
     }
 }
 
@@ -211,7 +300,7 @@ impl Options {
         let audio_codec = match configured_audio {
             "opus" | "libopus" => "libopus",
             "copy" => "copy",
-            _ => "aac",
+            _ => "libfdk_aac",
         }
         .to_owned();
         let bitrate_key = if audio_codec == "libopus" {
@@ -682,7 +771,10 @@ impl Inputs<'_> {
                 )
             })
             .filter(|decoder| {
-                cuda.contains(decoder) && self.options.encode_video && !metadata_only
+                cuda.contains(decoder)
+                    && self.options.encoder.ends_with("_nvenc")
+                    && self.options.encode_video
+                    && !metadata_only
             });
         let (args, fallback) = if decoder.is_some() {
             (
@@ -734,7 +826,26 @@ impl Inputs<'_> {
             if *index == primary
                 && let Some(decoder) = decoder
             {
-                args.pair("-c:v", decoder);
+                args.pair("-hwaccel", "cuda")
+                    .pair("-hwaccel_output_format", "cuda")
+                    .pair("-c:v:0", decoder);
+                let source = &self.sources[primary];
+                if options.crop
+                    && let Some(crop) = source.crop
+                    && let Some(video) = source.video()
+                {
+                    let bottom = video
+                        .height
+                        .checked_sub(crop.y)
+                        .and_then(|h| h.checked_sub(crop.height))
+                        .ok_or("Invalid vertical crop")?;
+                    let right = video
+                        .width
+                        .checked_sub(crop.x)
+                        .and_then(|w| w.checked_sub(crop.width))
+                        .ok_or("Invalid horizontal crop")?;
+                    args.pair("-crop", format!("{}x{bottom}x{}x{right}", crop.y, crop.x));
+                }
             }
             args.pair("-i", &self.sources[*index].path);
         }
@@ -795,13 +906,22 @@ impl Inputs<'_> {
                 mapped += 1;
                 args.pair("-map", format!("0:{}", video.index));
                 if options.encode_video {
-                    video_arguments(&mut args, options, ini, source, video)?;
+                    video_arguments(&mut args, options, ini, source, video, decoder.is_some())?;
                 } else {
                     args.pair("-c:v:0", "copy");
                 }
             }
-            if let Some(track) = self.tracks[primary].0.get(&video.index) {
-                metadata(&mut args, Kind::Video, 0, track);
+            for (out, stream) in source
+                .streams
+                .iter()
+                .filter(|s| s.kind == Kind::Video && (metadata_only || s.index == video.index))
+                .enumerate()
+            {
+                if !stream.flag("attached_pic")
+                    && let Some(track) = self.tracks[primary].0.get(&stream.index)
+                {
+                    metadata(&mut args, Kind::Video, out, track);
+                }
             }
         }
         if !metadata_only
@@ -852,13 +972,7 @@ impl Inputs<'_> {
                             fdk,
                         )?;
                     }
-                    let mut properties = track.clone();
-                    if keep {
-                        properties.default = false;
-                        properties.forced = false;
-                        properties.hearing_impaired = false;
-                    }
-                    metadata(&mut args, Kind::Audio, output_index, &properties);
+                    metadata(&mut args, Kind::Audio, output_index, track);
                     output_index += 1;
                 }
                 if keep
@@ -1029,6 +1143,7 @@ fn video_arguments(
     ini: &Ini,
     source: &Source,
     video: &Stream,
+    cuda: bool,
 ) -> Result<()> {
     let pixel_format = if options.main10 {
         "yuv420p10le"
@@ -1036,8 +1151,10 @@ fn video_arguments(
         "yuv420p"
     };
     let family = encoder_family(&options.encoder);
-    args.pair("-c:v:0", &options.encoder)
-        .pair("-pix_fmt:v:0", pixel_format);
+    args.pair("-c:v:0", &options.encoder);
+    if !cuda {
+        args.pair("-pix_fmt:v:0", pixel_format);
+    }
     let speed = options.speed.clamp(1, 7);
     match family {
         "nvenc" => {
@@ -1110,23 +1227,55 @@ fn video_arguments(
             },
         );
     }
+    if options.frame_rate == "passthrough" {
+        args.pair("-fps_mode:v:0", "passthrough");
+    }
     let mut filters = Vec::new();
-    if options.crop
-        && let Some(crop) = source.crop
-    {
-        filters.push(format!("crop={crop}"));
+    let scale = options.resolution != "-2:-2";
+    if scale && !config::dimensions(&options.resolution) {
+        return Err("Invalid output dimensions".into());
     }
-    if options.resolution != "-2:-2" {
-        if !config::dimensions(&options.resolution) {
-            return Err("Invalid output dimensions".into());
+    const DV_PARAMS: &str =
+        "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+    let tone_map = options.tone_map && video.hdr();
+    if cuda {
+        let format = if options.main10 { "p010le" } else { "nv12" };
+        if tone_map {
+            if scale {
+                filters.push(format!("scale_cuda={}", options.resolution));
+            }
+            if video.dolby_vision() {
+                filters.push(DV_PARAMS.into());
+            }
+            filters.push(
+                ini.required("Video Filters", "cuda_tonemap")?
+                    .replace("{format}", format),
+            );
+        } else {
+            // Release CUVID surfaces before NVENC lookahead queues the frames.
+            let size = if scale { &options.resolution } else { "iw:ih" };
+            filters.push(format!("scale_cuda={size}:format={format}:passthrough=0"));
         }
-        filters.push(format!("scale={}", options.resolution));
+    } else {
+        if options.crop
+            && let Some(crop) = source.crop
+        {
+            filters.push(format!("crop={crop}"));
+        }
+        if scale {
+            filters.push(format!("scale={}", options.resolution));
+        }
+        if tone_map {
+            if video.dolby_vision() {
+                filters.push(DV_PARAMS.into());
+            }
+            filters.push(
+                ini.required("Video Filters", "hdr_to_sdr")?
+                    .replace("{format}", pixel_format),
+            );
+        }
     }
-    if options.tone_map && video.hdr() {
-        filters.push(
-            ini.required("Video Filters", "hdr_to_sdr")?
-                .replace("{format}", pixel_format),
-        );
+    if tone_map {
         args.pair("-color_trc", "bt709")
             .pair("-color_primaries", "bt709")
             .pair("-colorspace", "bt709");
@@ -1308,6 +1457,7 @@ pub enum Event {
     Throughput(f64),
     Bitrate(String),
     Message(String),
+    Detail(String),
 }
 
 pub fn run(
@@ -1364,7 +1514,7 @@ pub fn run(
         cmd.args([
             "-hide_banner",
             "-loglevel",
-            "warning",
+            "level+info",
             "-nostdin",
             "-y",
             "-progress",
@@ -1464,6 +1614,10 @@ fn run_process(
     fps: Option<f64>,
 ) -> Result<()> {
     use std::time::Instant;
+    send(Event::Detail(format!(
+        "Executable: {}",
+        command.get_program().to_string_lossy()
+    )));
     send(Event::Message(format_command(
         format!("<{tool}>"),
         command.get_args(),
@@ -1536,6 +1690,8 @@ fn run_process(
                 last_error.clone_from(&line);
             }
             send(Event::Message(line));
+        } else if !stdout || tool != "ffmpeg" {
+            send(Event::Detail(line));
         }
     };
     let status = loop {
@@ -1565,7 +1721,10 @@ fn run_process(
 
 fn diagnostic(tool: &str, stdout: bool, line: &str) -> bool {
     if tool == "ffmpeg" {
-        return !stdout && !line.trim().is_empty();
+        return !stdout
+            && ["[warning]", "[error]", "[fatal]", "[panic]"]
+                .iter()
+                .any(|level| line.contains(level));
     }
     let lower = line.to_ascii_lowercase();
     ["error", "warn", "failed", "fatal", "cannot", "unable to"]
@@ -1620,6 +1779,188 @@ pub(crate) mod tests {
     };
 
     #[test]
+    #[ignore = "optional EA_DV_SAMPLE with Jellyfin FFmpeg and NVIDIA hardware"]
+    fn dolby_vision_sample() {
+        let Some(path) = std::env::var_os("EA_DV_SAMPLE") else {
+            return;
+        };
+        let ffmpeg = PathBuf::from(std::env::var_os("EA_FFMPEG_PATH").unwrap());
+        let ffprobe = PathBuf::from(std::env::var_os("EA_FFPROBE_PATH").unwrap());
+        let ini = Ini::parse(include_str!("../config.ini")).unwrap();
+        let presets = Ini::parse(include_str!("../presets.ini")).unwrap();
+        let caps = crate::runtime::detect(&ini, &ffmpeg).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let scan = Scan {
+            ffmpeg: &ffmpeg,
+            ffprobe: &ffprobe,
+            samples: ini.number("Video Filters", "auto_crop_samples").unwrap(),
+            frames: ini.number("Video Filters", "auto_crop_frames").unwrap(),
+            cuda_decoders: &caps.cuvid,
+        };
+        let sources = scan
+            .run(&[path.into()], false, false, |_, _| {})
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let video = sources[0].video().unwrap();
+        assert!(video.dolby_vision());
+        let options =
+            Options::preset(&ini, &presets, "Streaming", Some(video), &caps.encoders).unwrap();
+        let tracks = TrackSettings::new(&sources[0], &options);
+        let mut job = Inputs {
+            sources: &sources,
+            tracks: &[tracks],
+            routing: Routing::single(0),
+            options: &options,
+        }
+        .job(&ini, dir.path(), false, false, &caps.cuvid, caps.fdk)
+        .unwrap();
+        assert!(job.fallback.take().is_some());
+        job.args
+            .splice(0..0, [OsString::from("-ss"), OsString::from("120")]);
+        job.args
+            .extend([OsString::from("-t"), OsString::from("20")]);
+        job.duration = Some(20.0);
+        let start = std::time::Instant::now();
+        crate::queue::Schedule {
+            jobs: std::slice::from_ref(&job),
+            cancel: &[std::sync::Arc::new(AtomicBool::new(false))],
+            logs: dir.path(),
+            ffmpeg: &ffmpeg,
+            gain: None,
+            captions: None,
+            simultaneous: false,
+            metadata_jobs: 1,
+            minimum_fps: 0.0,
+        }
+        .run(|event| match event {
+            crate::queue::Update::Progress(_, Event::Message(msg)) => println!("{msg}"),
+            crate::queue::Update::Finished(_, result) => result.unwrap(),
+            _ => (),
+        });
+        let elapsed = start.elapsed().as_secs_f64();
+        let output = probe(&ffprobe, &job.output).unwrap();
+        let result = output.video().unwrap();
+        println!(
+            "{}x{} {} {:?} fps, {} seconds converted in {elapsed:.2}s",
+            result.width,
+            result.height,
+            result.color_transfer,
+            result.fps(),
+            output.duration.unwrap()
+        );
+        assert_eq!(result.color_transfer, "bt709");
+        assert!(!result.hdr());
+        assert_eq!(result.fps(), video.fps());
+        let log = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|item| {
+                item.file_name()
+                    .to_string_lossy()
+                    .starts_with("conversion-")
+            })
+            .unwrap();
+        let contents = fs::read_to_string(log.path()).unwrap();
+        for key in [
+            "tonemap_cuda",
+            "setparams",
+            "hevc_cuvid",
+            "hevc_nvenc",
+            "Stream mapping:",
+            "Completed",
+        ] {
+            assert!(contents.contains(key), "{key}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires EA_FFMPEG_PATH and EA_FFPROBE_PATH pointing to Jellyfin with NVIDIA hardware"]
+    fn nvidia_conversion_uses_cuda_crop_tonemapping_and_fdk() {
+        let ffmpeg = PathBuf::from(std::env::var_os("EA_FFMPEG_PATH").unwrap());
+        let ffprobe = PathBuf::from(std::env::var_os("EA_FFPROBE_PATH").unwrap());
+        let ini = Ini::parse(include_str!("../config.ini")).unwrap();
+        let presets = Ini::parse(include_str!("../presets.ini")).unwrap();
+        let caps = crate::runtime::detect(&ini, &ffmpeg).unwrap();
+        assert!(caps.fdk && caps.cuvid.iter().any(|id| id == "hevc_cuvid"));
+        let dir = tempfile::tempdir().unwrap();
+        for hdr in [false, true] {
+            let path = dir.path().join(if hdr { "hdr.mp4" } else { "sdr.mkv" });
+            let mut cmd = command(&ffmpeg);
+            cmd.args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                if hdr { "testsrc2=size=1280x800:rate=30:duration=2,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc" } else { "testsrc2=size=1280x800:rate=30:duration=2" },
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=d=2",
+                "-c:v",
+                "hevc_nvenc",
+                "-c:a",
+                "libfdk_aac",
+            ]);
+            if hdr {
+                cmd.args([
+                    "-pix_fmt",
+                    "p010le",
+                    "-color_trc",
+                    "smpte2084",
+                    "-color_primaries",
+                    "bt2020",
+                    "-colorspace",
+                    "bt2020nc",
+                ]);
+            }
+            let result = capture(cmd.arg(&path), Duration::from_secs(30)).unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let mut source = probe(&ffprobe, &path).unwrap();
+            assert_eq!(source.video().unwrap().hdr(), hdr);
+            source.crop = Some(media::Crop {
+                x: 0,
+                y: 32,
+                width: 1280,
+                height: 720,
+            });
+            let mut options =
+                Options::preset(&ini, &presets, "Streaming", source.video(), &caps.encoders)
+                    .unwrap();
+            options.audio_codec = "libfdk_aac".into();
+            options.resolution = if hdr { "960:-2" } else { "-2:-2" }.into();
+            let tracks = TrackSettings::new(&source, &options);
+            let mut job = Inputs {
+                sources: &[source],
+                tracks: &[tracks],
+                routing: Routing::single(0),
+                options: &options,
+            }
+            .job(&ini, dir.path(), false, false, &caps.cuvid, caps.fdk)
+            .unwrap();
+            assert!(job.fallback.take().is_some());
+            println!("{}", display_command(&ffmpeg, &job.args, &job.output));
+            run(&job, &ffmpeg, None, None, &AtomicBool::new(false), |e| {
+                if let Event::Message(line) = e {
+                    println!("{line}")
+                }
+            })
+            .unwrap();
+            let output = probe(&ffprobe, &job.output).unwrap();
+            let video = output.video().unwrap();
+            assert_eq!(video.height, if hdr { 540 } else { 720 });
+            assert!(!video.hdr());
+            assert_eq!(video.fps(), Some(30.0));
+            assert_eq!(output.tracks(Kind::Audio).next().unwrap().codec, "aac");
+        }
+    }
+
+    #[test]
     fn conversion_logs_hide_the_program_path_and_skip_progress() {
         let mut cmd = command("private/ffmpeg");
         cmd.args(["-i", "my file.mp4"]);
@@ -1628,7 +1969,7 @@ pub(crate) mod tests {
             "<ffmpeg> -i 'my file.mp4'"
         );
         assert!(!diagnostic("ffmpeg", true, "frame=42"));
-        assert!(diagnostic("ffmpeg", false, "Invalid data found"));
+        assert!(diagnostic("ffmpeg", false, "[error] Invalid data found"));
         assert!(!diagnostic("rsgain", true, "Scanning audio"));
         assert!(diagnostic("ccextractor", true, "Warning: damaged captions"));
     }
@@ -1857,7 +2198,7 @@ pub(crate) mod tests {
             diagnostics.get_mut().unwrap().join("\n")
         );
         let lines = diagnostics.get_mut().unwrap();
-        assert!(lines[0].starts_with("<ffmpeg> -hide_banner -loglevel warning "));
+        assert!(lines[0].starts_with("<ffmpeg> -hide_banner -loglevel level+info "));
         assert!(!lines.iter().any(|line| line.starts_with("Input #")
             || line.starts_with("frame=")
             || line.contains("Stream mapping:")));
@@ -1870,9 +2211,8 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn remux_chooses_available_video_from_b_with_audio_from_a() {
-        let source = |name: &str, streams| Source {
+    fn source(name: &str, streams: Vec<Stream>) -> Source {
+        Source {
             path: name.into(),
             size: None,
             chapter_count: 0,
@@ -1881,7 +2221,116 @@ pub(crate) mod tests {
             format: "matroska".into(),
             crop: None,
             preview: None,
-        };
+        }
+    }
+
+    #[test]
+    fn flags_are_independent_per_kind_and_stereo_is_editable() {
+        let ini = Ini::parse(include_str!("../config.ini")).unwrap();
+        let presets = Ini::parse(include_str!("../presets.ini")).unwrap();
+        let mut options = Options::preset(&ini, &presets, "Regular", None, &[]).unwrap();
+        options.keep_surround = true;
+        let streams = ["video","video","audio","audio","subtitle","subtitle"].iter().enumerate().map(|(i,kind)| {
+            serde_json::from_value(serde_json::json!({"index":i,"codec_type":kind,"channels":6,"disposition":{"default":1,"forced":1}})).unwrap()
+        }).collect();
+        let source = source("test.mkv", streams);
+        let mut tracks = TrackSettings::new(&source, &options);
+        assert!(tracks.0[&2].stereo.as_ref().unwrap().default);
+        assert!(!tracks.0[&2].default);
+        for i in [1, 3, 5] {
+            let before = tracks.0[&i].clone();
+            let mut after = before.clone();
+            after.default = true;
+            tracks.exclusive(&source, i, &before, &after);
+            assert!(!tracks.0[&(i - 1)].default);
+            assert!(tracks.0[&i].default);
+            assert!(!tracks.0[&i].forced);
+        }
+        let stereo = tracks.0[&2].stereo.as_ref().unwrap();
+        assert!(!stereo.default && stereo.forced);
+        let before = tracks.0[&3].clone();
+        let mut after = before.clone();
+        after.forced = true;
+        tracks.exclusive(&source, 3, &before, &after);
+        assert!(!tracks.0[&2].stereo.as_ref().unwrap().forced);
+        assert!(tracks.0[&3].default && tracks.0[&3].forced);
+        assert!(tracks.0[&0].forced && tracks.0[&4].forced);
+        let args = Inputs {
+            sources: &[source],
+            tracks: &[tracks],
+            routing: Routing::single(0),
+            options: &options,
+        }
+        .arguments(&ini, false, true, None)
+        .unwrap()
+        .0;
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-disposition:a:2" && pair[1] == "default+forced")
+        );
+    }
+
+    #[test]
+    fn dolby_vision_uses_pq_before_configured_tonemap_and_decoder_crop() {
+        let ini = Ini::parse(include_str!("../config.ini")).unwrap();
+        let presets = Ini::parse(include_str!("../presets.ini")).unwrap();
+        let video = serde_json::from_value(serde_json::json!({"index":0,"codec_type":"video","codec_name":"hevc","codec_tag_string":"dvh1","width":1920,"height":1080})).unwrap();
+        let mut src = source("dv.mkv", vec![video]);
+        src.crop = Some(media::Crop {
+            width: 1800,
+            height: 960,
+            x: 20,
+            y: 40,
+        });
+        let options = Options::preset(
+            &ini,
+            &presets,
+            "Streaming",
+            src.video(),
+            &["hevc_nvenc".into()],
+        )
+        .unwrap();
+        let tracks = TrackSettings::new(&src, &options);
+        let job = Inputs {
+            sources: &[src],
+            tracks: &[tracks],
+            routing: Routing::single(0),
+            options: &options,
+        }
+        .job(
+            &ini,
+            Path::new("out"),
+            false,
+            false,
+            &["hevc_cuvid".into()],
+            true,
+        )
+        .unwrap();
+        assert!(
+            job.args
+                .windows(2)
+                .any(|a| a[0] == "-crop" && a[1] == "40x80x20x100")
+        );
+        for (args, key, format) in [
+            (&job.args, "cuda_tonemap", "p010le"),
+            (job.fallback.as_ref().unwrap(), "hdr_to_sdr", "yuv420p10le"),
+        ] {
+            let filter =
+                args.windows(2).find(|pair| pair[0] == "-vf:v:0").unwrap()[1].to_string_lossy();
+            let tonemap = ini
+                .required("Video Filters", key)
+                .unwrap()
+                .replace("{format}", format);
+            assert!(filter.ends_with(&format!(
+                "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,{tonemap}"
+            )));
+            assert!(!filter.contains("hwdownload"));
+            assert!(!args.iter().any(|arg| arg == "-r:v:0"));
+        }
+    }
+
+    #[test]
+    fn remux_chooses_available_video_from_b_with_audio_from_a() {
         let audio =
             serde_json::from_str(r#"{"index": 0, "codec_type": "audio", "language": "eng"}"#)
                 .unwrap();

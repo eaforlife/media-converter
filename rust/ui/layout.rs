@@ -315,7 +315,7 @@ pub(super) fn summary(ui: &mut Ui, workspace: &Workspace) {
         card(ui, |ui| {
             section_label(ui, "VIDEO SOURCE");
             ui.heading("Detected video properties");
-            let hdr = if video.hdr() { "HDR" } else { "SDR" };
+            let hdr = video.dynamic_range();
             let details = [
                 ("Codec", video.codec.to_uppercase()),
                 ("Profile", video.profile.clone()),
