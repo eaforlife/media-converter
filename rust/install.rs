@@ -34,6 +34,8 @@ pub fn installer_event(executable: &Path) -> bool {
     };
     if let Some(updater) = updater(executable) {
         if flag == "--createShortcut" {
+            // Squirrel may retire the previous install before the first interactive launch.
+            let _ = prepare_install(executable, false);
             let path = executable.with_file_name("resources").join("config.ini");
             if let Ok(text) = fs::read_to_string(&path) {
                 let _ = config::write_atomic(&path, &config::replace_section(&text, CACHE, None));
@@ -51,6 +53,10 @@ pub fn installer_event(executable: &Path) -> bool {
 }
 
 pub fn cleanup(executable: &Path) -> Result<Vec<String>> {
+    prepare_install(executable, true)
+}
+
+fn prepare_install(executable: &Path, remove_old: bool) -> Result<Vec<String>> {
     let Some(update) = updater(executable) else {
         return Ok(Vec::new());
     };
@@ -81,6 +87,10 @@ pub fn cleanup(executable: &Path) -> Result<Vec<String>> {
     let resources = active.join("resources");
     if !real_directory(&resources, &active) {
         return Err("Could not validate the active resources directory".into());
+    }
+    reuse_tools(&resources, &previous)?;
+    if !remove_old {
+        return Ok(Vec::new());
     }
     let marker = resources.join("rust-storage-version");
     if fs::read_to_string(&marker).ok().as_deref() != Some(&current.to_string()) {
@@ -146,6 +156,71 @@ fn previous_installs(
     }
     previous.sort_by(|left, right| right.0.cmp(&left.0));
     Ok(previous)
+}
+
+// Keep the original usable until Squirrel finishes. Hard links retain the same
+// file data when the old directory is deleted, including DLLs and support files.
+fn stage_tree(source: &Path, target: &Path) -> Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let path = entry.path();
+        let destination = target.join(entry.file_name());
+        let metadata = fs::symlink_metadata(&path)?;
+        if linked(&metadata) {
+            return Err("Linked runtime entry".into());
+        }
+        if metadata.is_dir() {
+            fs::create_dir(&destination)?;
+            stage_tree(&path, &destination)?;
+        } else if metadata.is_file() {
+            if fs::hard_link(&path, &destination).is_err() {
+                fs::copy(&path, &destination)?;
+            }
+        } else {
+            return Err("Unsupported runtime entry".into());
+        }
+    }
+    Ok(())
+}
+
+fn reuse_tools(resources: &Path, previous: &[(Version, PathBuf)]) -> Result<()> {
+    let target = resources.join("lib");
+    if !target.exists() {
+        fs::create_dir(&target)?;
+    }
+    if !real_directory(&target, resources) {
+        return Err("Invalid runtime directory".into());
+    }
+    for (_, install) in previous {
+        let old = install.join("resources");
+        let lib = old.join("lib");
+        if !real_directory(&lib, &old) {
+            continue;
+        }
+        for (channel, tools) in [
+            ("ffmpeg-stable", &["ffmpeg.exe", "ffprobe.exe"][..]),
+            ("ffmpeg-unstable", &["ffmpeg.exe", "ffprobe.exe"][..]),
+            ("rsgain", &["rsgain.exe"][..]),
+            ("ccextractor", &["ccextractor.exe"][..]),
+        ] {
+            let source = lib.join(channel);
+            let destination = target.join(channel);
+            if destination.try_exists()? || !real_directory(&source, &lib) {
+                continue;
+            }
+            let regular = |name: &str| {
+                fs::symlink_metadata(source.join(name))
+                    .is_ok_and(|meta| meta.is_file() && !linked(&meta) && meta.len() > 0)
+            };
+            if !regular("release-tag") || !tools.iter().all(|name| regular(name)) {
+                continue;
+            }
+            let stage = tempfile::tempdir_in(&target)?;
+            stage_tree(&source, stage.path())?;
+            fs::rename(stage.path(), destination)?;
+        }
+    }
+    Ok(())
 }
 
 fn migrate(resources: &Path, previous: &[(Version, PathBuf)]) -> Result<()> {
@@ -287,6 +362,60 @@ mod tests {
             .map(|(_, path)| path.file_name().unwrap().to_str().unwrap())
             .collect();
         assert_eq!(names, ["app-3.0.2-beta.1", "app-3.0.1"]);
+    }
+
+    #[test]
+    fn update_reuses_complete_channels_without_overwriting_current_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let old = root.join("app-1.0.0");
+        let new = root.join("app-1.1.0/resources");
+        let lib = old.join("resources/lib");
+        fs::create_dir_all(&new).unwrap();
+        for name in [
+            "ffmpeg-stable",
+            "ffmpeg-unstable",
+            "rsgain",
+            "ccextractor",
+            "other",
+        ] {
+            let dir = lib.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("release-tag"), "v1").unwrap();
+            fs::write(dir.join("helper.dll"), "support").unwrap();
+            let exe = if name.starts_with("ffmpeg") {
+                "ffmpeg"
+            } else {
+                name
+            };
+            fs::write(dir.join(format!("{exe}.exe")), "tool").unwrap();
+        }
+        fs::write(lib.join("ffmpeg-stable/ffprobe.exe"), "probe").unwrap();
+        let previous = [(Version::new(1, 0, 0), old)];
+        reuse_tools(&new, &previous).unwrap();
+        let active = new.join("lib");
+        for name in ["ffmpeg-stable", "rsgain", "ccextractor"] {
+            assert_eq!(
+                fs::read_to_string(active.join(name).join("helper.dll")).unwrap(),
+                "support"
+            );
+            assert_eq!(
+                fs::read_to_string(active.join(name).join("release-tag")).unwrap(),
+                "v1"
+            );
+        }
+        assert!(!active.join("ffmpeg-unstable").exists());
+        assert!(!active.join("other").exists());
+        config::write_atomic(&active.join("rsgain/release-tag"), "v2").unwrap();
+        reuse_tools(&new, &previous).unwrap();
+        assert_eq!(
+            fs::read_to_string(active.join("rsgain/release-tag")).unwrap(),
+            "v2"
+        );
+        assert_eq!(
+            fs::read_to_string(lib.join("rsgain/release-tag")).unwrap(),
+            "v1"
+        );
     }
 
     #[test]

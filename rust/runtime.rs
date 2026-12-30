@@ -392,6 +392,56 @@ fn move_runtime(from: &Path, to: &Path) -> std::io::Result<()> {
     unreachable!()
 }
 
+fn restore_archive(cache: &Path, archive: &Path, asset: &Asset) -> Result<()> {
+    let mut reader = fs::File::open(cache)?.take(asset.size + 1);
+    if asset.digest.is_none() {
+        return Err("Missing release checksum".into());
+    }
+    save_archive(&mut reader, archive, asset)
+}
+
+fn cache_archive(archive: &Path, cache: &Path) -> Result<()> {
+    let parent = cache.parent().ok_or("Missing cache directory")?;
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut fs::File::open(archive)?, &mut temp)?;
+    temp.persist(cache)?;
+    Ok(())
+}
+
+fn download_archive(asset: &Asset, archive: &Path) -> Result<()> {
+    let agent = agent(300);
+    let mut response = agent.get(&asset.browser_download_url).call()?;
+    let mut reader = response.body_mut().as_reader().take(asset.size + 1);
+    save_archive(&mut reader, archive, asset)
+}
+
+fn save_archive(reader: &mut impl Read, archive: &Path, asset: &Asset) -> Result<()> {
+    let mut writer = fs::File::create(archive)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut written = 0;
+    loop {
+        let length = reader.read(&mut buffer)?;
+        if length == 0 {
+            break;
+        }
+        written += length as u64;
+        writer.write_all(&buffer[..length])?;
+        digest.update(&buffer[..length]);
+    }
+    drop(writer);
+    if written != asset.size
+        || asset
+            .digest
+            .as_ref()
+            .is_some_and(|expected| expected != &format!("sha256:{:x}", digest.finalize()))
+    {
+        return Err("Runtime download did not match its release metadata".into());
+    }
+    Ok(())
+}
+
 fn install_runtime(
     root: &Path,
     name: &str,
@@ -422,31 +472,28 @@ fn install_runtime(
     }
     let stage = tempfile::tempdir_in(root)?;
     let archive = stage.path().join(&asset.name);
-    notify(format!("Downloading {name} {}", release.tag_name));
-    let agent = agent(300);
-    let mut response = agent.get(&asset.browser_download_url).call()?;
-    let mut reader = response.body_mut().as_reader().take(asset.size + 1);
-    let mut writer = fs::File::create(&archive)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    let mut written = 0;
-    loop {
-        let length = reader.read(&mut buffer)?;
-        if length == 0 {
-            break;
-        }
-        written += length as u64;
-        writer.write_all(&buffer[..length])?;
-        digest.update(&buffer[..length]);
-    }
-    drop(writer);
-    if written != asset.size
-        || asset
-            .digest
-            .as_ref()
-            .is_some_and(|expected| expected != &format!("sha256:{:x}", digest.finalize()))
+    // Replacing a macOS app bundle also replaces its Resources directory.
+    // Cache only archives with an upstream checksum and never run tools here.
+    let cache = if cfg!(target_os = "macos") && asset.digest.is_some() {
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library/Caches/io.github.eaforlife.ea-media-tools")
+                .join(name)
+        })
+    } else {
+        None
+    };
+    if cache
+        .as_ref()
+        .is_some_and(|path| restore_archive(path, &archive, asset).is_ok())
     {
-        return Err("Runtime download did not match its release metadata".into());
+        notify(format!("Reusing {name} {}", release.tag_name));
+    } else {
+        notify(format!("Downloading {name} {}", release.tag_name));
+        download_archive(asset, &archive)?;
+        if let Some(cache) = cache {
+            let _ = cache_archive(&archive, &cache);
+        }
     }
     notify(format!("Extracting {name}"));
     let extracted = stage.path().join("extracted");
@@ -754,6 +801,43 @@ mod tests {
             let info = tool_output(&tool, &["-version"]).unwrap();
             println!("{} {}", tool.display(), info.lines().next().unwrap());
         }
+    }
+
+    #[test]
+    fn unchanged_release_skips_download_and_cache_rejects_changed_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let folder = root.join("rsgain");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("release-tag"), "v1").unwrap();
+        fs::write(folder.join(executable("rsgain")), "binary").unwrap();
+        let mut release = Release {
+            tag_name: "v1".into(),
+            draft: false,
+            prerelease: false,
+            assets: vec![],
+        };
+        let asset = Asset {
+            name: "test".into(),
+            browser_download_url: String::new(),
+            size: 3,
+            digest: Some(format!("sha256:{:x}", Sha256::digest(b"abc"))),
+        };
+        let install = |release: &Release| {
+            install_runtime(root, "rsgain", release, &asset, &["rsgain"], &|_| {
+                panic!("unexpected network request")
+            })
+        };
+        assert_eq!(install(&release).unwrap(), folder);
+        release.tag_name = "v2".into();
+        assert!(install(&release).is_err());
+        let archive = root.join("test");
+        let cache = root.join("cache");
+        fs::write(&archive, b"abc").unwrap();
+        cache_archive(&archive, &cache).unwrap();
+        restore_archive(&cache, &archive, &asset).unwrap();
+        fs::write(&cache, b"xyz").unwrap();
+        assert!(restore_archive(&cache, &archive, &asset).is_err());
     }
 
     #[test]
