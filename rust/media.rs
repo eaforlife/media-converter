@@ -89,6 +89,18 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub fn cuda_input(&self, decoder: &str) -> [String; 6] {
+        let i = self.index;
+        [
+            format!("-hwaccel:{i}"),
+            "cuda".into(),
+            format!("-hwaccel_output_format:{i}"),
+            "cuda".into(),
+            format!("-c:{i}"),
+            decoder.into(),
+        ]
+    }
+
     pub fn flag(&self, name: &str) -> bool {
         self.disposition.get(name) == Some(&1)
     }
@@ -243,21 +255,31 @@ struct Probe {
 }
 
 pub fn probe(ffprobe: &Path, path: &Path) -> Result<Source> {
-    let output = capture(
-        command(ffprobe)
-            .args([
-                "-v",
-                "error",
-                "-show_streams",
-                "-show_format",
-                "-show_chapters",
-                "-of",
-                "json",
-                "-i",
-            ])
-            .arg(path),
-        Duration::from_secs(30),
-    )?;
+    let inspect = |extra: &[&str]| {
+        capture(
+            command(ffprobe)
+                .args(extra)
+                .args([
+                    "-v",
+                    "error",
+                    "-show_streams",
+                    "-show_format",
+                    "-show_chapters",
+                    "-of",
+                    "json",
+                    "-i",
+                ])
+                .arg(path),
+            Duration::from_secs(30),
+        )
+    };
+    // New FFprobe versions only report embedded CC after decoding frames.
+    let mut output = inspect(&["-analyze_frames", "-read_intervals", "%+3"])?;
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("analyze_frames")
+    {
+        output = inspect(&[])?;
+    }
     if !output.status.success() {
         return Err(format!(
             "{}: {}",
@@ -558,11 +580,7 @@ impl Scan<'_> {
         if !self.cuda_decoders.contains(&decoder) {
             return Vec::new();
         }
-        ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-c:v"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain([decoder])
-            .collect()
+        video.cuda_input(&decoder).into()
     }
 
     fn visual(

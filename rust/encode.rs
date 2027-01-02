@@ -676,6 +676,7 @@ pub struct Job {
 
 #[derive(Clone)]
 pub struct Caption {
+    embedded_video: Option<usize>,
     pub input: PathBuf,
     pub codec: String,
     pub track: Track,
@@ -833,13 +834,11 @@ impl Inputs<'_> {
             if *index == primary
                 && let Some(decoder) = decoder
             {
-                args.pair("-hwaccel", "cuda")
-                    .pair("-hwaccel_output_format", "cuda")
-                    .pair("-c:v:0", decoder);
                 let source = &self.sources[primary];
+                let video = source.video().ok_or("No video stream for CUDA decoding")?;
+                args.0.extend(video.cuda_input(decoder).map(OsString::from));
                 if options.crop
                     && let Some(crop) = source.crop
-                    && let Some(video) = source.video()
                 {
                     let bottom = video
                         .height
@@ -1031,6 +1030,13 @@ impl Inputs<'_> {
                         && captions.is_none()
                     {
                         captions = Some(Caption {
+                            embedded_video: subtitle_source
+                                .video()
+                                .filter(|_| {
+                                    stream.synthetic_caption
+                                        && subtitle_source.format.split(',').any(|f| f == "mp4")
+                                })
+                                .map(|v| v.index),
                             input: subtitle_source.path.clone(),
                             codec: subtitle_codec(options, stream, track).to_owned(),
                             track: track.clone(),
@@ -1160,7 +1166,14 @@ fn video_arguments(
     let family = encoder_family(&options.encoder);
     args.pair("-c:v:0", &options.encoder);
     if !cuda {
-        args.pair("-pix_fmt:v:0", pixel_format);
+        args.pair(
+            "-pix_fmt:v:0",
+            if family == "nvenc" && options.main10 {
+                "p010le"
+            } else {
+                pixel_format
+            },
+        );
     }
     let speed = options.speed.clamp(1, 7);
     match family {
@@ -1206,13 +1219,13 @@ fn video_arguments(
         }
     }
     if options.codec == "HEVC" && options.main10 {
-        args.pair("-profile:v", "main10");
+        args.pair("-profile:v:0", "main10");
     }
     if options.codec == "H.264" && options.high {
-        args.pair("-profile:v", "high");
+        args.pair("-profile:v:0", "high");
     }
     if options.codec == "HEVC" && options.format == "mp4" {
-        args.pair("-tag:v", "hvc1");
+        args.pair("-tag:v:0", "hvc1");
     }
     args.pair("-b:v", format!("{}k", options.bitrate));
     if options.bitrate_control && options.max_rate > 0 {
@@ -1298,7 +1311,7 @@ fn video_arguments(
         }
     }
     if !filters.is_empty() {
-        args.pair("-vf:v:0", filters.join(","));
+        args.pair("-filter:v:0", filters.join(","));
     }
     Ok(())
 }
@@ -1484,15 +1497,17 @@ pub fn run(
         .path()
         .join(job.output.file_name().ok_or("Missing output filename")?);
     let mut args = job.args.clone();
+    let caption_dir;
+    let mut extracted = None;
     if let Some(caption) = &job.captions
         && let Some(extractor) = ccextractor
     {
-        let srt = directory.path().join("captions.srt");
+        caption_dir = tempfile::Builder::new().prefix("ea-cc-").tempdir()?;
+        let srt = caption_dir.path().join("captions.srt");
         let mut source = caption.input.clone();
-        let ascii_dir;
-        if cfg!(windows) && !source.to_string_lossy().is_ascii() {
-            ascii_dir = tempfile::Builder::new().prefix("ea-cc-").tempdir()?;
-            let staged = ascii_dir
+        if cfg!(windows) && caption.embedded_video.is_none() && !source.to_string_lossy().is_ascii()
+        {
+            let staged = caption_dir
                 .path()
                 .join("input")
                 .with_extension(source.extension().unwrap_or_default());
@@ -1504,12 +1519,25 @@ pub fn run(
             }
             source = staged;
         }
+        // Avoid CCExtractor's MP4 demuxer for captions carried in video SEI.
+        if let Some(index) = caption.embedded_video {
+            let ts = caption_dir.path().join("captions.ts");
+            let mut remux = command(ffmpeg);
+            remux
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(&source)
+                .args(["-map", &format!("0:{index}"), "-c", "copy", "-f", "mpegts"])
+                .arg(&ts);
+            run_process(&mut remux, "ffmpeg", cancel, &send, None, None)?;
+            source = ts;
+        }
         let mut cmd = command(extractor);
         cmd.args(["-out=srt", "-utf8", "-o"]).arg(&srt).arg(&source);
         if run_process(&mut cmd, "ccextractor", cancel, &send, None, None).is_ok()
             && srt.metadata().is_ok_and(|file| file.len() > 0)
         {
             add_caption(&mut args, &srt, caption);
+            extracted = Some((srt, caption));
         } else {
             send(Event::Message(
                 "Closed captions could not be extracted".into(),
@@ -1540,10 +1568,7 @@ pub fn run(
                 "Hardware decode failed. Retrying with software decode. {error}"
             )));
             let mut fallback = fallback.clone();
-            let srt = directory.path().join("captions.srt");
-            if let Some(caption) = &job.captions
-                && srt.metadata().is_ok_and(|file| file.len() > 0)
-            {
+            if let Some((srt, caption)) = extracted {
                 add_caption(&mut fallback, &srt, caption);
             }
             encode(&fallback)?;
@@ -1968,6 +1993,164 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cover_first_job_targets_the_movie() {
+        let art=serde_json::from_value(serde_json::json!({"index":0,"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}})).unwrap();
+        let movie=serde_json::from_value(serde_json::json!({"index":1,"codec_type":"video","codec_name":"hevc","width":3240,"height":2160})).unwrap();
+        let job = cover_job(source("music.mp4", vec![art, movie]), Path::new("out"));
+        assert!(
+            job.args
+                .windows(2)
+                .any(|p| p[0] == "-c:1" && p[1] == "hevc_cuvid")
+        );
+        for args in [&job.args, job.fallback.as_ref().unwrap()] {
+            assert!(args.iter().any(|a| a == "-filter:v:0"));
+            assert!(args.windows(2).any(|p| p[0] == "-c:v:1" && p[1] == "copy"));
+            assert!(
+                args.windows(2)
+                    .any(|p| p[0] == "-c:v:0" && p[1] == "hevc_nvenc")
+            );
+        }
+    }
+
+    fn cover_job(src: Source, dir: &Path) -> Job {
+        let ini = Ini::parse(include_str!("../config.ini")).unwrap();
+        let presets = Ini::parse(include_str!("../presets.ini")).unwrap();
+        let mut options = Options::preset(
+            &ini,
+            &presets,
+            "Music Video",
+            src.video(),
+            &["hevc_nvenc".into()],
+        )
+        .unwrap();
+        options.strip_metadata = false;
+        for key in ["b_frames", "multipass"] {
+            options.advanced.insert(key.into(), "0".into());
+        }
+        let tracks = TrackSettings::new(&src, &options);
+        Inputs {
+            sources: &[src],
+            tracks: &[tracks],
+            routing: Routing::single(0),
+            options: &options,
+        }
+        .job(
+            &ini,
+            dir,
+            false,
+            false,
+            &["hevc_cuvid".into(), "h264_cuvid".into()],
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires EA_COVER_SAMPLE (HEVC with JPEG cover and audio), Jellyfin tools and NVIDIA hardware"]
+    fn cover_sample() {
+        let ffmpeg = PathBuf::from(std::env::var_os("EA_FFMPEG_PATH").unwrap());
+        let ffprobe = PathBuf::from(std::env::var_os("EA_FFPROBE_PATH").unwrap());
+        let path = PathBuf::from(std::env::var_os("EA_COVER_SAMPLE").unwrap());
+        for cuda in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = probe(&ffprobe, &path).unwrap();
+            let duration = src.duration.unwrap();
+            let mut job = cover_job(src, dir.path());
+            let fallback = job.fallback.take().unwrap();
+            if !cuda {
+                job.args = fallback;
+                job.args.extend([OsString::from("-t"), OsString::from("4")]);
+            }
+            println!("{}", display_command(&ffmpeg, &job.args, &job.output));
+            run(&job, &ffmpeg, None, None, &AtomicBool::new(false), |e| {
+                if let Event::Message(line) = e {
+                    println!("{line}")
+                }
+            })
+            .unwrap();
+            let output = probe(&ffprobe, &job.output).unwrap();
+            assert!(
+                output
+                    .streams
+                    .iter()
+                    .any(|s| s.flag("attached_pic") && s.codec == "mjpeg")
+            );
+            let video = output.video().unwrap();
+            println!(
+                "cuda={cuda} {}x{} {:?}s",
+                video.width, video.height, output.duration
+            );
+            assert_eq!(video.codec, "hevc");
+            assert!(output.tracks(Kind::Audio).next().is_some());
+            if cuda {
+                assert!((output.duration.unwrap() - duration).abs() < 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn caption_mapping_keeps_art_and_video_separate() {
+        for codec in ["eia_608", "eia_708"] {
+            let video=serde_json::from_value(serde_json::json!({"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160})).unwrap();
+            let art=serde_json::from_value(serde_json::json!({"index":1,"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}})).unwrap();
+            let cc = serde_json::from_value(
+                serde_json::json!({"index":2,"codec_type":"subtitle","codec_name":codec}),
+            )
+            .unwrap();
+            let job = cover_job(source("cc.mp4", vec![video, art, cc]), Path::new("out"));
+            let caption = job.captions.unwrap();
+            assert!(caption.embedded_video.is_none());
+            for mut args in [job.args, job.fallback.unwrap()] {
+                add_caption(&mut args, Path::new("captions.srt"), &caption);
+                for (key, value) in [
+                    ("-i", "captions.srt"),
+                    ("-map", "1:0"),
+                    ("-c:s:0", "mov_text"),
+                    ("-c:v:1", "copy"),
+                ] {
+                    assert!(args.windows(2).any(|p| p[0] == key && p[1] == value));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires EA_CC_SAMPLE with embedded captions, EA_CC and NVIDIA Jellyfin tools"]
+    fn embedded_caption_sample() {
+        let tool = |key: &str| PathBuf::from(std::env::var_os(key).unwrap());
+        let ffmpeg = tool("EA_FFMPEG_PATH");
+        let ffprobe = tool("EA_FFPROBE_PATH");
+        let src = probe(&ffprobe, &tool("EA_CC_SAMPLE")).unwrap();
+        assert!(src.streams.iter().any(|s| s.synthetic_caption));
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = cover_job(src, dir.path());
+        assert!(job.captions.is_some());
+        assert!(job.fallback.take().is_some());
+        run(
+            &job,
+            &ffmpeg,
+            None,
+            Some(&tool("EA_CC")),
+            &AtomicBool::new(false),
+            |e| {
+                if let Event::Message(line) = e {
+                    println!("{line}")
+                }
+            },
+        )
+        .unwrap();
+        let out = probe(&ffprobe, &job.output).unwrap();
+        assert!(out.tracks(Kind::Subtitle).any(|s| s.codec == "mov_text"));
+        let text = command(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&job.output)
+            .args(["-map", "0:s:0", "-f", "srt", "-"])
+            .output()
+            .unwrap();
+        assert!(text.status.success() && String::from_utf8_lossy(&text.stdout).contains("-->"));
+    }
+
+    #[test]
     fn conversion_logs_hide_the_program_path_and_skip_progress() {
         let mut cmd = command("private/ffmpeg");
         cmd.args(["-i", "my file.mp4"]);
@@ -2191,7 +2374,7 @@ pub(crate) mod tests {
         assert!(
             job.args
                 .windows(2)
-                .any(|args| args[0] == "-vf:v:0" && args[1] == "crop=320:200:0:20")
+                .any(|args| args[0] == "-filter:v:0" && args[1] == "crop=320:200:0:20")
         );
         let mut diagnostics = std::sync::Mutex::new(Vec::new());
         let result = run(&job, ffmpeg, None, None, &AtomicBool::new(false), |event| {
@@ -2390,8 +2573,11 @@ pub(crate) mod tests {
             (&job.args, "cuda_tonemap", "p010le"),
             (job.fallback.as_ref().unwrap(), "hdr_to_sdr", "yuv420p10le"),
         ] {
-            let filter =
-                args.windows(2).find(|pair| pair[0] == "-vf:v:0").unwrap()[1].to_string_lossy();
+            let filter = args
+                .windows(2)
+                .find(|pair| pair[0] == "-filter:v:0")
+                .unwrap()[1]
+                .to_string_lossy();
             let tonemap = ini
                 .required("Video Filters", key)
                 .unwrap()

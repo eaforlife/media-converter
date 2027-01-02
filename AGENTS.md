@@ -44,7 +44,13 @@ Writable state lives in packaged resources on Windows/macOS, XDG user data for D
 
 Streaming starts with editable B-frames and multipass off at every tier. Streaming B-frames and tier-specific spatial AQ take precedence over Main10 defaults. Streaming 4K uses NVENC CQ 34 and spatial AQ 6. Configured 5.1 and 7.1 stereo downmix gain is 2.0. The editable compression checkbox controls both compressor and peak limiter, leaving gain intact.
 
+Use the probed absolute video stream index for CUDA input options in previews, crop detection and conversion. Scope output filters, profile and codec tag to video output 0 so copied artwork stays unfiltered. The ignored cover_sample test uses EA_COVER_SAMPLE, EA_FFMPEG_PATH and EA_FFPROBE_PATH for a local HEVC music video with JPEG artwork.
+
+FFprobe analyzes the opening three seconds for in-video captions where supported. For selected embedded MP4 captions, stream-copy the video into a temporary MPEG-TS for CCExtractor to avoid its MP4 demuxer crash. Separate CEA tracks use the source directly. Keep the SRT through hardware and fallback muxing. The ignored embedded_caption_sample test uses EA_CC_SAMPLE and EA_CC plus the same Jellyfin tool variables.
+
 ## Releases
+
+Release CI omits development debug info and incremental compilation. Windows tests use the release profile to share dependencies with packaging.
 
 macOS release jobs use the Intel runner for both Rust targets to avoid dependence on Apple Silicon runner availability. Verify the executable architecture before packaging each ZIP.
 
@@ -52,4 +58,4 @@ macOS release jobs use the Intel runner for both Rust targets to avoid dependenc
 
 `updatepolicy` on main is the urgent-update gate. With urgentUpdate enabled, minVersion requires an exact match. Set it only after verifying publication of the release and all installers. Missing or invalid policy and a policy older than the installation require retry. Never downgrade. A required update blocks runtime initialization and offers Update and restart or Exit. Keep updater failures from bypassing the gate.
 
-The v4.0.3 release workflow advances the urgent policy after checking the stable release and all seven uploaded assets.
+The v4.0.4 release workflow advances the urgent policy after checking the stable release and all seven uploaded assets.

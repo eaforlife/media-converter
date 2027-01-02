@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -31,7 +35,8 @@ jobs:
           node-version-file: '.nvmrc'
           cache: npm
       - run: rustup update stable
-      - run: cargo test --locked
+      # Share optimized dependencies with the packaging build.
+      - run: cargo test --locked --release
       - run: npm ci --ignore-scripts
       - run: npm run make
       - uses: actions/upload-artifact@v7
@@ -101,7 +106,7 @@ jobs:
           body_path: .github/release-notes/${{ github.ref_name }}.md
           files: release-artifacts/**/*
       - name: Require the published hotfix after verifying installers
-        if: github.ref_name == 'v4.0.3'
+        if: github.ref_name == 'v4.0.4'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -128,13 +133,13 @@ jobs:
           PY
           git fetch origin main
           git switch --detach FETCH_HEAD
-          grep -Fx 'version = "4.0.3"' Cargo.toml
+          grep -Fx 'version = "4.0.4"' Cargo.toml
           grep -Fx 'urgentUpdate=1' updatepolicy
-          if grep -Fxq 'minVersion=4.0.3' updatepolicy; then exit 0; fi
-          grep -Fx 'minVersion=4.0.2' updatepolicy
-          sed -i 's/^minVersion=4\.0\.2$/minVersion=4.0.3/' updatepolicy
+          if grep -Fxq 'minVersion=4.0.4' updatepolicy; then exit 0; fi
+          grep -Fx 'minVersion=4.0.3' updatepolicy
+          sed -i 's/^minVersion=4\.0\.3$/minVersion=4.0.4/' updatepolicy
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add updatepolicy
-          git commit -m "Require published EA Media Tools 4.0.3"
+          git commit -m "Require published EA Media Tools 4.0.4"
           git push origin HEAD:main
