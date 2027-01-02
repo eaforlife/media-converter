@@ -42,6 +42,8 @@ Writable state lives in packaged resources on Windows/macOS, XDG user data for D
 - Each launch and each job writes a timestamped UTC startup- or conversion- file in the writable app root under logs. Recreate that managed folder on version changes. File logs include executable paths, detailed diagnostics and progress. Settings opens the folder.
 - Settings replaces the main view until Close settings or Escape. Preserve the workspace and show the active FFmpeg path there. On-screen conversion logs show commands with tool placeholders and warnings/errors only. Follow new starts while viewing a running job, pausing when browsing completed or future jobs.
 
+Streaming starts with editable B-frames and multipass off at every tier. Streaming B-frames and tier-specific spatial AQ take precedence over Main10 defaults. Streaming 4K uses NVENC CQ 34 and spatial AQ 6. Configured 5.1 and 7.1 stereo downmix gain is 2.0. The editable compression checkbox controls both compressor and peak limiter, leaving gain intact.
+
 ## Releases
 
 macOS release jobs use the Intel runner for both Rust targets to avoid dependence on Apple Silicon runner availability. Verify the executable architecture before packaging each ZIP.
@@ -50,4 +52,4 @@ macOS release jobs use the Intel runner for both Rust targets to avoid dependenc
 
 `updatepolicy` on main is the urgent-update gate. With urgentUpdate enabled, minVersion requires an exact match. Set it only after verifying publication of the release and all installers. Missing or invalid policy and a policy older than the installation require retry. Never downgrade. A required update blocks runtime initialization and offers Update and restart or Exit. Keep updater failures from bypassing the gate.
 
-The v4.0.2 release workflow advances the urgent policy after checking the stable release and all seven uploaded assets.
+The v4.0.3 release workflow advances the urgent policy after checking the stable release and all seven uploaded assets.

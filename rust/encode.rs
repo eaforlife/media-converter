@@ -354,11 +354,18 @@ impl Options {
             };
             advanced.insert(
                 "spatial_aq".to_owned(),
-                ini.required("Main10 Defaults", aq_key)?.to_owned(),
+                get(&format!("spatial_aq_{tier_name}"))
+                    .unwrap_or(ini.required("Main10 Defaults", aq_key)?)
+                    .to_owned(),
             );
             advanced.insert(
                 "b_frames".to_owned(),
-                ini.required("Main10 Defaults", "b_frames")?.to_owned(),
+                if name == "Streaming" {
+                    u8::from(flag("b_frames", ini.flag("Main10 Defaults", "b_frames")?)?)
+                        .to_string()
+                } else {
+                    ini.required("Main10 Defaults", "b_frames")?.to_owned()
+                },
             );
         }
         let mut options = Self {
@@ -1434,8 +1441,8 @@ fn audio_arguments(
         filters.push(ini.required("Audio Filters", name)?.to_owned());
         if options.compress {
             filters.push(ini.required("Audio Filters", "compressor")?.to_owned());
+            filters.push(ini.required("Audio Filters", "peak_limiter")?.to_owned());
         }
-        filters.push(ini.required("Audio Filters", "peak_limiter")?.to_owned());
         args.pair(format!("-ac:a:{index}"), "2");
     }
     args.pair(format!("-filter:a:{index}"), filters.join(","));
@@ -2268,6 +2275,74 @@ pub(crate) mod tests {
             args.windows(2)
                 .any(|pair| pair[0] == "-disposition:a:2" && pair[1] == "default+forced")
         );
+    }
+
+    #[test]
+    fn streaming_tiers_respect_preset_controls() {
+        let ini = Ini::parse(include_str!("../config.ini")).unwrap();
+        let presets = Ini::parse(include_str!("../presets.ini")).unwrap();
+        for height in [360, 720, 1080, 2160] {
+            let video = serde_json::from_value(
+                serde_json::json!({"index":0,"codec_type":"video","height":height}),
+            )
+            .unwrap();
+            let o = Options::preset(
+                &ini,
+                &presets,
+                "Streaming",
+                Some(&video),
+                &["hevc_nvenc".into(), "av1_nvenc".into()],
+            )
+            .unwrap();
+            for key in ["b_frames", "multipass"] {
+                assert_eq!(o.advanced[key], presets.required("Streaming", key).unwrap());
+            }
+            if height == 2160 {
+                assert_eq!(
+                    o.quality,
+                    presets
+                        .number::<u32>("Streaming", "quality_nvenc_4k")
+                        .unwrap()
+                );
+                assert_eq!(
+                    o.advanced["spatial_aq"],
+                    presets.required("Streaming", "spatial_aq_4k").unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn downmix_compression_controls_both_filters() {
+        let ini = Ini::parse(include_str!("../config.ini")).unwrap();
+        let presets = Ini::parse(include_str!("../presets.ini")).unwrap();
+        let mut o = Options::preset(&ini, &presets, "Streaming", None, &[]).unwrap();
+        o.downmix = true;
+        o.encode_audio = true;
+        for (channels, key) in [(6, "downmix_5_1"), (8, "downmix_7_1")] {
+            let stream = serde_json::from_value(
+                serde_json::json!({"index":1,"codec_type":"audio","channels":channels}),
+            )
+            .unwrap();
+            let track = Track::from_stream(&stream, "libopus", &o.downmix_bitrate);
+            for enabled in [false, true] {
+                o.compress = enabled;
+                let mut args = Arguments(vec![]);
+                audio_arguments(
+                    &mut args, &ini, &o, &stream, &track, 0, false, false, false, true,
+                )
+                .unwrap();
+                let filter =
+                    args.0.windows(2).find(|p| p[0] == "-filter:a:0").unwrap()[1].to_string_lossy();
+                assert!(filter.contains(ini.required("Audio Filters", key).unwrap()));
+                for effect in ["compressor", "peak_limiter"] {
+                    assert_eq!(
+                        filter.contains(ini.required("Audio Filters", effect).unwrap()),
+                        enabled
+                    );
+                }
+            }
+        }
     }
 
     #[test]

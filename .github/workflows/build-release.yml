@@ -101,7 +101,7 @@ jobs:
           body_path: .github/release-notes/${{ github.ref_name }}.md
           files: release-artifacts/**/*
       - name: Require the published hotfix after verifying installers
-        if: github.ref_name == 'v4.0.2'
+        if: github.ref_name == 'v4.0.3'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -128,13 +128,13 @@ jobs:
           PY
           git fetch origin main
           git switch --detach FETCH_HEAD
-          grep -Fx 'version = "4.0.2"' Cargo.toml
+          grep -Fx 'version = "4.0.3"' Cargo.toml
           grep -Fx 'urgentUpdate=1' updatepolicy
-          if grep -Fxq 'minVersion=4.0.2' updatepolicy; then exit 0; fi
-          grep -Fx 'minVersion=4.0.1' updatepolicy
-          sed -i 's/^minVersion=4\.0\.1$/minVersion=4.0.2/' updatepolicy
+          if grep -Fxq 'minVersion=4.0.3' updatepolicy; then exit 0; fi
+          grep -Fx 'minVersion=4.0.2' updatepolicy
+          sed -i 's/^minVersion=4\.0\.2$/minVersion=4.0.3/' updatepolicy
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add updatepolicy
-          git commit -m "Require published EA Media Tools 4.0.2"
+          git commit -m "Require published EA Media Tools 4.0.3"
           git push origin HEAD:main
